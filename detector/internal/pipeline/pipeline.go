@@ -1,6 +1,6 @@
 // Package pipeline turns normalized filesystem events into scanner jobs:
-// event -> relevance (with +x override) -> settle -> job build -> queue.
-// It never blocks on the scanner: queue.Push is non-blocking.
+// event -> relevance (with +x override) -> settle -> lstat -> state.Store.Observe.
+// It never blocks on the scanner: Observe only queues a journal record.
 package pipeline
 
 import (
@@ -13,12 +13,15 @@ import (
 	"cldetector/internal/filter"
 	"cldetector/internal/job"
 	"cldetector/internal/model"
-	"cldetector/internal/queue"
+	"cldetector/internal/state"
 )
 
 // CreateSettle is how long a freshly created file waits for its close-write before being
 // submitted anyway (covers hardlinks and files created but never closed promptly).
 const CreateSettle = 500 * time.Millisecond
+
+// Trigger asks for a reconciliation walk (implemented by reconcile.Reconciler).
+type Trigger interface{ Trigger(reason string) }
 
 type pend struct {
 	at       float64   // first observation
@@ -28,8 +31,10 @@ type pend struct {
 // Pipeline holds exec-state tracking and pending (settling) files.
 type Pipeline struct {
 	Root string
-	Q    queue.Queue
+	St   state.Store
 	Logf func(string, ...any)
+	// Reconcile, if set, is triggered on kernel queue overflow.
+	Reconcile Trigger
 
 	mu      sync.Mutex
 	exec    map[string]struct{} // paths known to carry an exec bit (startup scan builds it; NEVER submitted)
@@ -46,30 +51,25 @@ type Pipeline struct {
 // BeginSeeding must be called before events start flowing and before SeedExecState.
 func (p *Pipeline) BeginSeeding() { p.seeding.Store(true) }
 
-func New(root string, q queue.Queue, logf func(string, ...any)) *Pipeline {
+func New(root string, st state.Store, logf func(string, ...any)) *Pipeline {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	return &Pipeline{Root: root, Q: q, Logf: logf, exec: map[string]struct{}{}, pending: map[string]pend{}}
+	return &Pipeline{Root: root, St: st, Logf: logf, exec: map[string]struct{}{}, pending: map[string]pend{}}
 }
 
 func isExecMode(fi os.FileInfo) bool { return fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0 }
 
-// SeedExecState records already-executable files without submitting anything (AC-07 needs the
-// "before" state to tell a newly gained +x from utime/atime ATTRIB). Runs in the background.
-func (p *Pipeline) SeedExecState(ctx context.Context, walk func(root string, fn func(path string, fi os.FileInfo)) error) {
-	defer p.seeding.Store(false)
-	n := 0
-	_ = walk(p.Root, func(path string, fi os.FileInfo) {
-		if ctx.Err() == nil && isExecMode(fi) {
-			p.mu.Lock()
-			p.exec[path] = struct{}{}
-			p.mu.Unlock()
-			n++
-		}
-	})
-	p.Logf("exec-state seeded: %d executable files (no startup submissions)", n)
+// SeedExec records an already-executable file without submitting anything (AC-07 needs the
+// "before" state to tell a newly gained +x from utime/atime ATTRIB). Called by the reconcile walk.
+func (p *Pipeline) SeedExec(path string) {
+	p.mu.Lock()
+	p.exec[path] = struct{}{}
+	p.mu.Unlock()
 }
+
+// EndSeeding is called when the seeding walk finished (complete or not).
+func (p *Pipeline) EndSeeding() { p.seeding.Store(false) }
 
 // Run consumes events until ctx is done or in is closed.
 func (p *Pipeline) Run(ctx context.Context, in <-chan model.Event) {
@@ -94,7 +94,10 @@ func (p *Pipeline) handle(ev model.Event) {
 	p.Events.Add(1)
 	if ev.Kind.Has(model.KindOverflow) {
 		p.Overflows.Add(1)
-		p.Logf("WARNING: kernel event queue OVERFLOW: events were lost; changes may be missed (no reconciliation in Phase 1)")
+		p.Logf("WARNING: kernel event queue OVERFLOW: events were lost; triggering reconciliation")
+		if p.Reconcile != nil {
+			p.Reconcile.Trigger("overflow")
+		}
 		return
 	}
 	if ev.Kind.Has(model.KindDir) {
@@ -104,6 +107,9 @@ func (p *Pipeline) handle(ev model.Event) {
 	if err != nil || !fi.Mode().IsRegular() { // gone, symlink or special: nothing to scan (AC-15/AC-10)
 		p.Dropped.Add(1)
 		p.forget(ev.Path)
+		if filter.DocRootOf(ev.Path) != "" {
+			p.St.Deleted(ev.Path) // vanished (or replaced by a symlink): forget the inventory entry
+		}
 		return
 	}
 	exec := isExecMode(fi)
@@ -183,11 +189,15 @@ func (p *Pipeline) flushDue() {
 }
 
 func (p *Pipeline) submit(path, reason string, observed float64) {
-	j, err := job.Build(path, reason, observed)
-	if err != nil {
+	fi, err := os.Lstat(path)
+	statAt := time.Now().UnixNano() // stamped right after the lstat: orders this against reconcile walks
+	if err != nil || !fi.Mode().IsRegular() {
 		p.Dropped.Add(1) // vanished between event and stat (AC-15)
+		if err != nil && filter.DocRootOf(path) != "" {
+			p.St.Deleted(path)
+		}
 		return
 	}
-	p.Q.Push(j)
+	p.St.Observe(state.Change{Path: path, Ver: job.VersionOf(fi), Reason: reason, ObservedAt: observed, StatAt: statAt})
 	p.Submitted.Add(1)
 }
