@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -46,8 +47,9 @@ const (
 // overflows) but lets a stalled reader grow kernel memory without bound (unaccounted
 // to the process on older kernels). It is therefore OPT-IN: DETECTOR_FANOTIFY_UNLIMITED=1.
 type Fanotify struct {
-	fd      int
-	mountFd int
+	fd        int
+	mountFd   int
+	closeOnce sync.Once
 }
 
 func (*Fanotify) Name() string { return "fanotify" }
@@ -85,8 +87,10 @@ func NewFanotify(root string) (*Fanotify, error) {
 func (f *Fanotify) Close() { f.close() }
 
 func (f *Fanotify) close() {
-	syscall.Close(f.fd)
-	syscall.Close(f.mountFd)
+	f.closeOnce.Do(func() {
+		syscall.Close(f.fd)
+		syscall.Close(f.mountFd)
+	})
 }
 
 // dirPath resolves a file handle (starting at handle_bytes) to a directory path.

@@ -89,6 +89,10 @@ def main():
     noise = sorted(p for p in got if not relevant(p, after.get(p, (0, 0, 0, False))[3]) and p in after)
     lat = sorted(j["sent_at"] - j["observed_at"] for j in jobs if "sent_at" in j)
     pct = lambda q: round(lat[int(q * (len(lat) - 1))], 3) if lat else None
+    try:
+        print("detector.log:", [l.strip() for l in open(f"{w}/detector.log") if "backend=" in l or "fanotify" in l][:3])
+    except OSError:
+        pass
     print(json.dumps({"scenario": a.scenario, "expected": len(expected), "submitted_unique": len(got),
                       "missing": len(missing), "noise": len(noise), "dup_submissions": len(jobs) - len(got),
                       "lat_p50": pct(.5), "lat_p95": pct(.95), "lat_max": pct(1), "workdir": w}))
