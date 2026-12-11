@@ -30,6 +30,8 @@ type Options struct {
 	Logf         func(format string, args ...any) // rate-limited ERROR sink; default: stderr via log-less fmt
 	// OpenFile opens journal/snapshot files; default os.OpenFile. Tests inject failing writers.
 	OpenFile func(name string, flag int, perm os.FileMode) (File, error)
+	// SyncDir fsyncs a directory; default opens and fsyncs it. Test seam.
+	SyncDir func(dir string) error
 }
 
 func (o *Options) fill() {
@@ -48,11 +50,25 @@ func (o *Options) fill() {
 	if o.Logf == nil {
 		o.Logf = func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) }
 	}
+	if o.SyncDir == nil {
+		o.SyncDir = syncDir
+	}
 	if o.OpenFile == nil {
 		o.OpenFile = func(n string, fl int, p os.FileMode) (File, error) { return os.OpenFile(n, fl, p) }
 	}
 }
 
+// Durability notes (known limits, by design):
+//   - Recovery uses CRC-stop semantics: a corrupt record in the middle of the journal (bit rot)
+//     ends replay there; later records are dropped with a WARN log and the tail is truncated.
+//   - After an fsync error the kernel may have dropped dirty pages, so a bare retry of fsync
+//     proves nothing. The writer therefore keeps the whole unsynced buffer and, on retry, rewrites
+//     it from the last known-durable offset before fsyncing again (offset advances only after
+//     write+fsync both succeed).
+//   - Compaction keeps the previous snapshot as snapshot.prev. If the newest snapshot is corrupt,
+//     Open logs ERROR, sets a Health error and falls back to snapshot.prev with Baseline()==false
+//     so the next reconcile re-submits everything (safe direction).
+//
 // JournalStore implements Store with an append-only journal plus snapshot compaction.
 type JournalStore struct {
 	o    Options
@@ -60,24 +76,26 @@ type JournalStore struct {
 	root string
 	lock *os.File
 
-	mu      sync.Mutex
-	entries map[string]*entry
-	accts   map[string]*account
-	sched   scheduler
-	seq     uint64
-	buf     []byte // framed records awaiting write+fsync
-	st      Stats
-	nPend   int
-	nInfl   int
-	recon   time.Time
-	baseln  bool
-	closed  bool
-	wakeCh  chan struct{}
-	wakeOK  bool // lastWake is meaningful
-	lastWk  time.Time
-	healthE error
-	errCnt  int64
-	lastLog time.Time
+	mu       sync.Mutex
+	entries  map[string]*entry
+	accts    map[string]*account
+	sched    scheduler
+	seq      uint64
+	buf      []byte // framed records awaiting write+fsync
+	st       Stats
+	nPend    int
+	nInfl    int
+	recon    time.Time
+	baseln   bool
+	closed   bool
+	wakeCh   chan struct{}
+	wakeOK   bool // lastWake is meaningful
+	lastWk   time.Time
+	healthE  error
+	fellBack bool
+	degraded error // snapshot fallback in effect; cleared by the next successful compaction
+	errCnt   int64
+	lastLog  time.Time
 
 	// writer state, guarded by ioMu
 	ioMu     sync.Mutex
@@ -124,7 +142,7 @@ func Open(dir, root string, o Options) (*JournalStore, error) {
 		lk.Close()
 		return nil, err
 	}
-	s.baseln = len(s.entries) > 0 || !s.recon.IsZero()
+	s.baseln = (len(s.entries) > 0 || !s.recon.IsZero()) && !s.fellBack
 	s.st.Replayed = s.nPend
 	go s.loop()
 	return s, nil
@@ -406,14 +424,19 @@ func (s *JournalStore) Ack(it Item) {
 		return
 	}
 	s.st.Acked++
-	s.setInflight(e, false)
-	e.attempts = 0
+	stale := e.inflight && it.Ver != e.ifVer // late ack of an older version: lease of the newer one stays
+	if !stale {
+		s.setInflight(e, false)
+		e.attempts = 0
+	}
 	e.hasAcked, e.acked = true, it.Ver
 	if e.pend && e.pVer == it.Ver {
-		s.sched.remove(e)
+		if e.inHeap {
+			s.sched.remove(e)
+		}
 		s.setPend(e, false)
 	}
-	if !e.pend {
+	if !e.pend && !e.inflight {
 		e.known = it.Ver
 	}
 	s.emitAck(e.path, it.Ver, e.lastSent)
@@ -424,8 +447,8 @@ func (s *JournalStore) Release(it Item, retryAt time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e := s.entries[it.Path]
-	if e == nil || !e.inflight {
-		return
+	if e == nil || !e.inflight || it.Ver != e.ifVer {
+		return // not the lease being held: must not disturb a newer one
 	}
 	s.st.Released++
 	s.setInflight(e, false)
@@ -450,6 +473,9 @@ func (s *JournalStore) Drop(it Item) {
 	if e == nil {
 		return
 	}
+	if e.inflight && it.Ver != e.ifVer {
+		return
+	}
 	s.st.Dropped++
 	if e.inflight {
 		s.setInflight(e, false)
@@ -470,6 +496,7 @@ func (s *JournalStore) MarkReconciled(at time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.recon = at
+	s.fellBack = false
 	var w enc
 	w.b = append(w.b, recRecon)
 	w.i(at.UnixNano())
@@ -493,7 +520,10 @@ func (s *JournalStore) Stats() Stats {
 func (s *JournalStore) Health() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.healthE
+	if s.healthE != nil {
+		return s.healthE
+	}
+	return s.degraded
 }
 
 // StorageErrors is the count of persistence failures observed (diagnostics counter).

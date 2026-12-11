@@ -23,10 +23,20 @@ func (s *JournalStore) jPath(g uint64) string {
 
 func (s *JournalStore) recover() error {
 	if b, err := os.ReadFile(s.snapPath()); err == nil {
-		if err := s.loadSnapshot(b); err != nil {
-			return fmt.Errorf("state snapshot %s unreadable (not deleting it): %w", s.snapPath(), err)
+		if lerr := s.loadSnapshot(b); lerr != nil {
+			s.resetState()
+			pb, perr := os.ReadFile(s.snapPath() + ".prev")
+			if perr != nil || s.loadSnapshot(pb) != nil {
+				return fmt.Errorf("state snapshot %s unreadable and no usable snapshot.prev: %w", s.snapPath(), lerr)
+			}
+			_ = os.Rename(s.snapPath(), s.snapPath()+".corrupt")
+			s.degraded = fmt.Errorf("state snapshot corrupt (%v): fell back to snapshot.prev, full reconcile required", lerr)
+			s.o.Logf("ERROR %v", s.degraded)
+			s.fellBack = true
+			s.snapSize = int64(len(pb))
+		} else {
+			s.snapSize = int64(len(b))
 		}
-		s.snapSize = int64(len(b))
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("state snapshot: %w", err)
 	}
@@ -70,8 +80,14 @@ func (s *JournalStore) recover() error {
 		_ = f.Sync()
 	}
 	s.f, s.goodOff, s.jbytes = f, good, good
-	_ = syncDir(s.dir)
+	_ = s.o.SyncDir(s.dir)
 	return nil
+}
+
+func (s *JournalStore) resetState() {
+	s.entries, s.accts = map[string]*entry{}, map[string]*account{}
+	s.sched, s.seq, s.nPend, s.nInfl = scheduler{}, 0, 0, 0
+	s.recon, s.gen, s.fellBack = time.Time{}, 0, false
 }
 
 func (s *JournalStore) loadSnapshot(b []byte) error {
@@ -103,6 +119,9 @@ func (s *JournalStore) applyRecord(p []byte) {
 		s.baseln = d.bl()
 		if ns := d.i(); ns != 0 {
 			s.recon = time.Unix(0, ns)
+		}
+		if len(d.b) > 0 && d.bl() {
+			s.fellBack = true // snapshot written from a fallback state: reconcile still owed
 		}
 	case recObs:
 		path := d.s()
@@ -161,6 +180,7 @@ func (s *JournalStore) applyRecord(p []byte) {
 		}
 	case recRecon:
 		s.recon = time.Unix(0, d.i())
+		s.fellBack = false
 	case recEntry:
 		path := d.s()
 		e := s.newEntry(path)
@@ -198,6 +218,7 @@ func (s *JournalStore) encodeSnapshot(gen uint64) []byte {
 	} else {
 		w.i(s.recon.UnixNano())
 	}
+	w.bl(s.fellBack)
 	out = frame(out, w.b)
 	for _, e := range s.entries {
 		w = enc{}
@@ -281,7 +302,7 @@ func (s *JournalStore) flushLocked(forceCompact bool) error {
 		s.setErr(err)
 		return err
 	}
-	if forceCompact && s.goodOff == 0 && s.snapSize > 0 {
+	if forceCompact && s.goodOff == 0 && s.snapSize > 0 && !s.needsRecon() {
 		s.clearErr()
 		return nil
 	}
@@ -309,7 +330,7 @@ func (s *JournalStore) writeLocked(data []byte) error {
 			return err
 		}
 		s.f, s.goodOff = f, 0
-		if err := syncDir(s.dir); err != nil {
+		if err := s.o.SyncDir(s.dir); err != nil {
 			return err
 		}
 	}
@@ -357,17 +378,19 @@ func (s *JournalStore) compactLocked() error {
 		err = cerr
 	}
 	if err == nil {
+		_ = os.Remove(s.snapPath() + ".prev")
+		_ = os.Link(s.snapPath(), s.snapPath()+".prev") // keep previous generation as fallback
 		err = os.Rename(tmp, s.snapPath())
-	}
-	if err == nil {
-		err = syncDir(s.dir)
 	}
 	if err != nil {
 		restore()
 		_ = os.Remove(tmp)
 		return err
 	}
-	// the snapshot (generation gen) is durable: switch journals
+	// Rename succeeded: the snapshot of generation gen is authoritative from now on, so switch
+	// journals regardless of whether the directory fsync below succeeds (that is a Health error,
+	// not a rollback: appending to the old generation would be deleted by recovery).
+	dirErr := s.o.SyncDir(s.dir)
 	old := s.jPath(s.gen)
 	if s.f != nil {
 		_ = s.f.Close()
@@ -376,10 +399,13 @@ func (s *JournalStore) compactLocked() error {
 	_ = os.Remove(old)
 	s.gen, s.goodOff, s.snapSize = gen, 0, int64(len(snap))
 	s.mu.Lock()
-	s.gen = gen
 	s.jbytes = 0
+	s.degraded = nil
 	s.mu.Unlock()
-	return s.writeLocked(nil) // create the new journal
+	if err := s.writeLocked(nil); err != nil { // create the new journal
+		return err
+	}
+	return dirErr
 }
 
 // Close flushes, writes a final snapshot, releases the directory lock. Idempotent.
@@ -466,3 +492,9 @@ func DefaultDir(root string) string {
 }
 
 var _ = model.Version{}
+
+func (s *JournalStore) needsRecon() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.fellBack
+}
