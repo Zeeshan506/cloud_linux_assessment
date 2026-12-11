@@ -1,5 +1,5 @@
 # Phase 2 acceptance report (for human sign-off) — candidate score, NOT awarded until you accept
-Build: detector-p2 b902dad (binaries 7b653b3) (merged W1+W2+W3 + QA fixes). Phase 1 record is separate (tag phase1-accepted; internal 102/110).
+Build: detector-p2 f4bde56 (binaries 7b653b3) (merged W1+W2+W3 + QA fixes). Phase 1 record is separate (tag phase1-accepted; internal 102/110).
 QA = independent read-only sdd-qa agents. E2E evidence = scanner-ACCEPTED acks vs sha256/inode/exec ground truth (specs/evidence/phase2/final_build_9c36726/*.out).
 
 | ID | W | Verdict | Evidence |

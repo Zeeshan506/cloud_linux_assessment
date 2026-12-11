@@ -1,6 +1,6 @@
 # Phase 2 rationale (CloudLinux Engineering Discovery Challenge)
 
-Final commit: detector-p2 `b902dad` (binaries from `7b653b3`). Submission: `submission.patch` = complete `detector/` tree against the ORIGINAL package baseline `d15f70fbf24535e601f9154a4e1f6e1d409c1c98`,
+Final commit: detector-p2 `f4bde56` (binaries from `7b653b3`). Submission: `submission.patch` = complete `detector/` tree against the ORIGINAL package baseline `d15f70fbf24535e601f9154a4e1f6e1d409c1c98`,
 produced by the unmodified `packaging/make-submission.sh` in a scratch clone and re-applied to a fresh baseline clone (tree identical, shipped binaries
 reproduce from source, targeted E2E run on the patched tree). Run: `SEED_TREE=… SCANNER_SOCKET=… detector/run.sh`. Design and measurements: `detector/docs/ARCHITECTURE.md`;
 decision log with rejected alternatives: `ENGINEERING_DECISIONS.md` (D-001 … D-0xx).
