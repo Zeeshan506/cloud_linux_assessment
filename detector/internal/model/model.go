@@ -1,23 +1,26 @@
 // Package model holds the types shared by all detector components.
 package model
 
-// Kind classifies a normalized filesystem event.
-type Kind int
+// Kind is a bit set classifying a normalized filesystem event. Kernel masks combine bits
+// (e.g. CREATE|ISDIR), so backends OR the relevant bits and consumers test with Has.
+type Kind uint32
 
 const (
-	KindCreate     Kind = iota // new name appeared (file created / hardlinked)
-	KindCloseWrite             // file closed after write
-	KindMovedTo                // name moved/renamed into a watched directory
-	KindAttrib                 // attribute change (possible +x gain)
-	KindDirMovedIn             // directory moved in; contents must be enumerated
-	KindDirCreate              // directory created
-	KindOverflow               // kernel event queue overflow; Path empty
+	KindCreate     Kind = 1 << iota // new name appeared (file created / hardlinked)
+	KindCloseWrite                  // file closed after write
+	KindMovedTo                     // name moved/renamed into a watched directory
+	KindAttrib                      // attribute change (possible +x gain; also utime/atime/link count)
+	KindDir                         // the affected name is a directory (combined with Create/MovedTo)
+	KindOverflow                    // kernel event queue overflow; Path empty
 )
+
+// Has reports whether all bits of b are set.
+func (k Kind) Has(b Kind) bool { return k&b == b }
 
 // Event is a backend-independent, path-resolved filesystem event.
 type Event struct {
 	Kind Kind
-	Path string  // absolute path of the affected name (hardlinks are distinct paths)
+	Path string  // absolute path of the affected name (hardlinks are distinct paths); never follows symlinks
 	At   float64 // unix seconds when the event was observed
 }
 
