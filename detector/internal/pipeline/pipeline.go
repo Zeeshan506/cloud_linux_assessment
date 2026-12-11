@@ -118,12 +118,13 @@ func (p *Pipeline) handle(ev model.Event) {
 		p.touched[ev.Path] = struct{}{}
 		p.mu.Unlock()
 	}
+	statAt := time.Now().UnixNano()
 	fi, err := os.Lstat(ev.Path)
 	if err != nil || !fi.Mode().IsRegular() { // gone, symlink or special: nothing to scan (AC-15/AC-10)
 		p.Dropped.Add(1)
 		p.forget(ev.Path)
 		if filter.DocRootOf(ev.Path) != "" {
-			p.St.Deleted(ev.Path) // vanished (or replaced by a symlink): forget the inventory entry
+			p.St.DeletedAt(ev.Path, statAt) // vanished (or replaced by a symlink): forget the inventory entry
 		}
 		return
 	}
@@ -209,7 +210,7 @@ func (p *Pipeline) submit(path, reason string, observed float64) {
 	if err != nil || !fi.Mode().IsRegular() {
 		p.Dropped.Add(1) // vanished between event and stat (AC-15), or now a symlink/special
 		if filter.DocRootOf(path) != "" {
-			p.St.Deleted(path)
+			p.St.DeletedAt(path, statAt)
 		}
 		return
 	}

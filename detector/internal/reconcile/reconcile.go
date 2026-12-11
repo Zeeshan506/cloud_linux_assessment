@@ -130,7 +130,7 @@ func (r *Reconciler) walk(ctx context.Context, why string) {
 		}
 		if !fi.Mode().IsRegular() { // symlinks and specials are never scan targets
 			if _, ok := r.Store.Known(path); ok {
-				r.Store.Deleted(path) // known file replaced by a symlink/special: forget it
+				r.Store.DeletedAt(path, statAt) // known file replaced by a symlink/special: forget it
 				del++
 			}
 			return nil
@@ -173,8 +173,9 @@ func (r *Reconciler) walk(ctx context.Context, why string) {
 			}
 		})
 		for _, p := range cand {
+			dAt := time.Now().UnixNano() // BEFORE the lstat: a newer Observe survives DeletedAt
 			if _, lerr := os.Lstat(p); errors.Is(lerr, fs.ErrNotExist) {
-				r.Store.Deleted(p)
+				r.Store.DeletedAt(p, dAt)
 				del++
 			}
 		}

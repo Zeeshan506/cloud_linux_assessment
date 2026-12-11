@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"cldetector/internal/job"
+	"cldetector/internal/model"
 	"cldetector/internal/state"
 )
 
@@ -319,6 +320,18 @@ func TestSymlinkReplacementForgetsKnownPath(t *testing.T) {
 	newR(root, st, t).walk(context.Background(), "t")
 	if _, ok := st.Known(f); ok {
 		t.Fatal("symlink replacement kept stale inventory")
+	}
+}
+
+func TestDeletedAtOrderedAgainstNewerObserve(t *testing.T) {
+	root, pub := tree(t)
+	st := newFake()
+	gone := filepath.Join(pub, "gone.php")
+	st.known[gone] = model.Version{Ino: 1, Size: 1}
+	st.statAt[gone] = time.Now().Add(time.Hour).UnixNano() // a live Observe newer than the ENOENT lstat
+	newR(root, st, t).walk(context.Background(), "t")
+	if _, ok := st.known[gone]; !ok || len(st.DeletedP) != 0 {
+		t.Fatalf("newer observation wiped by stale delete: %v", st.DeletedP)
 	}
 }
 

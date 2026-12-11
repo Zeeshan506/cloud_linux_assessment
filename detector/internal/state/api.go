@@ -68,6 +68,10 @@ type Store interface {
 	Observe(c Change)
 	// Deleted forgets a path that no longer exists (pending dropped; an in-flight lease may finish).
 	Deleted(path string)
+	// DeletedAt is Deleted conditioned on ordering: it applies only if statAt (unix ns, taken BEFORE
+	// the lstat that reported the path gone) >= the entry's latest observation StatAt. A newer
+	// Observe that raced in after that lstat survives.
+	DeletedAt(path string, statAt int64)
 	// Known returns the newest observed version (pending, in-flight or acknowledged).
 	Known(path string) (model.Version, bool)
 	// ForEachKnown iterates every tracked path (for deletion detection during reconcile).

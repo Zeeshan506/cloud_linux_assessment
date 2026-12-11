@@ -3,6 +3,7 @@ package state
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -132,6 +133,10 @@ func Open(dir, root string, o Options) (*JournalStore, error) {
 		lk.Close()
 		return nil, fmt.Errorf("state dir %s is locked by another detector instance: %w", dir, err)
 	}
+	if err := checkRootFile(dir, root); err != nil {
+		lk.Close()
+		return nil, err
+	}
 	s := &JournalStore{
 		o: o, dir: dir, root: filepath.Clean(root), lock: lk,
 		entries: map[string]*entry{}, accts: map[string]*account{},
@@ -142,7 +147,8 @@ func Open(dir, root string, o Options) (*JournalStore, error) {
 		lk.Close()
 		return nil, err
 	}
-	s.baseln = (len(s.entries) > 0 || !s.recon.IsZero()) && !s.fellBack
+	// Only a completed reconcile counts: a first launch killed mid-walk has entries but no baseline.
+	s.baseln = !s.recon.IsZero() && !s.fellBack
 	s.st.Replayed = s.nPend
 	go s.loop()
 	return s, nil
@@ -359,13 +365,15 @@ func (s *JournalStore) Observe(c Change) {
 	s.schedule(e)
 }
 
-func (s *JournalStore) Deleted(path string) {
+func (s *JournalStore) Deleted(path string) { s.DeletedAt(path, math.MaxInt64) }
+
+func (s *JournalStore) DeletedAt(path string, statAt int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return
 	}
-	if e := s.entries[path]; e != nil {
+	if e := s.entries[path]; e != nil && statAt >= e.knownStat {
 		s.removeEntry(e)
 		s.emitDel(path)
 	}
@@ -540,9 +548,10 @@ func (s *JournalStore) StorageErrors() int64 {
 func (s *JournalStore) setErr(err error) {
 	now := s.o.Now()
 	s.mu.Lock()
+	first := s.healthE == nil
 	s.healthE = fmt.Errorf("state storage: %w", err)
 	s.errCnt++
-	logIt := now.Sub(s.lastLog) >= 10*time.Second || s.lastLog.IsZero()
+	logIt := first || now.Sub(s.lastLog) >= 10*time.Second || s.lastLog.IsZero()
 	if logIt {
 		s.lastLog = now
 	}
@@ -557,6 +566,7 @@ func (s *JournalStore) clearErr() {
 	s.mu.Lock()
 	if s.healthE != nil {
 		s.healthE = nil
+		s.lastLog = time.Time{} // next failure is a transition: log immediately
 		s.mu.Unlock()
 		s.o.Logf("INFO state persistence recovered")
 		return

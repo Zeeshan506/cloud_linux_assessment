@@ -33,9 +33,13 @@ func (f *fakeStore) Observe(c state.Change) {
 	f.known[c.Path], f.statAt[c.Path] = c.Ver, c.StatAt
 	f.Changes = append(f.Changes, c)
 }
-func (f *fakeStore) Deleted(p string) {
+func (f *fakeStore) Deleted(p string) { f.DeletedAt(p, 1<<62) }
+func (f *fakeStore) DeletedAt(p string, at int64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if s, ok := f.statAt[p]; ok && at < s {
+		return
+	}
 	delete(f.known, p)
 	f.DeletedP = append(f.DeletedP, p)
 }

@@ -422,10 +422,17 @@ func (s *JournalStore) Close() error {
 	s.ioMu.Lock()
 	err := s.flushLocked(true)
 	if s.f != nil {
-		_ = s.f.Close()
+		if cerr := s.f.Close(); err == nil {
+			err = cerr
+		}
 		s.f = nil
 	}
 	s.ioMu.Unlock()
+	if err == nil {
+		s.mu.Lock()
+		err = s.healthE
+		s.mu.Unlock()
+	}
 	syscall.Flock(int(s.lock.Fd()), syscall.LOCK_UN)
 	s.lock.Close()
 	return err
@@ -470,25 +477,55 @@ func DefaultDir(root string) string {
 	if d := os.Getenv("DETECTOR_STATE_DIR"); d != "" {
 		return d
 	}
+	rp, err := resolve(root)
+	if err != nil {
+		rp = root
+	}
+	h := sha256.Sum256([]byte(rp))
+	sub := hex.EncodeToString(h[:6])
 	const sys = "/var/lib/cldetector"
 	if err := os.MkdirAll(sys, 0o700); err == nil {
 		probe := filepath.Join(sys, ".w")
 		if f, err := os.OpenFile(probe, os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
 			f.Close()
 			os.Remove(probe)
-			return sys
+			return filepath.Join(sys, sub)
 		}
 	}
-	rp, err := resolve(root)
-	if err != nil {
-		rp = root
-	}
-	h := sha256.Sum256([]byte(rp))
 	tmp := os.Getenv("TMPDIR")
 	if tmp == "" {
 		tmp = "/tmp"
 	}
-	return filepath.Join(tmp, "cldetector-"+hex.EncodeToString(h[:6]))
+	return filepath.Join(tmp, "cldetector-"+sub)
+}
+
+// checkRootFile binds a state dir to one watched tree: the resolved root is persisted in
+// <dir>/root on first use and a later Open for a different root is refused.
+func checkRootFile(dir, root string) error {
+	if root == "" {
+		return nil
+	}
+	rp, err := resolve(root)
+	if err != nil {
+		rp = filepath.Clean(root)
+	}
+	p := filepath.Join(dir, "root")
+	if b, err := os.ReadFile(p); err == nil {
+		if got := strings.TrimSpace(string(b)); got != rp {
+			return fmt.Errorf("state dir %s was written for root %q, not %q: refusing to share state across trees (use a different DETECTOR_STATE_DIR)", dir, got, rp)
+		}
+		return nil
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("state dir root file: %w", err)
+	}
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, []byte(rp+"\n"), 0o600); err != nil {
+		return fmt.Errorf("state dir root file: %w", err)
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		return fmt.Errorf("state dir root file: %w", err)
+	}
+	return nil
 }
 
 var _ = model.Version{}

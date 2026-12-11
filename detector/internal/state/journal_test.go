@@ -296,6 +296,7 @@ func TestUnsyncedLostButSyncedKept(t *testing.T) {
 	clk := newClock()
 	dir := t.TempDir()
 	s := newStore(t, dir, clk, nil)
+	s.MarkReconciled(clk.Now())
 	obs(s, p("a", "x"), 1, clk.Now())
 	s.Sync()
 	obs(s, p("a", "y"), 1, clk.Now()) // not synced
