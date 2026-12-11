@@ -39,3 +39,14 @@ type Job struct {
 	MTime      float64 `json:"mtime"`       // fractional unix seconds
 	ObservedAt float64 `json:"observed_at"` // fractional unix seconds
 }
+
+// Version identifies one on-disk version of a file. Equality means "same content as far as a
+// scanner cares": a rewrite changes size and/or mtime_ns, an atomic replace changes the inode, and a
+// newly gained exec bit changes Exec. Content hashing is deliberately not used (D-033).
+type Version struct {
+	Dev     uint64 `json:"d"`
+	Ino     uint64 `json:"i"`
+	Size    int64  `json:"s"`
+	MtimeNs int64  `json:"m"`
+	Exec    bool   `json:"x,omitempty"`
+}
