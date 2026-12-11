@@ -420,7 +420,11 @@ func (s *JournalStore) Ack(it Item) {
 	if e == nil {
 		return
 	}
-	if !e.inflight && !(e.pend && e.pVer == it.Ver) {
+	av := it.SentVer
+	if av == (model.Version{}) {
+		av = it.Ver
+	}
+	if !e.inflight && !(e.pend && e.pVer == av) {
 		return
 	}
 	s.st.Acked++
@@ -429,17 +433,17 @@ func (s *JournalStore) Ack(it Item) {
 		s.setInflight(e, false)
 		e.attempts = 0
 	}
-	e.hasAcked, e.acked = true, it.Ver
-	if e.pend && e.pVer == it.Ver {
+	e.hasAcked, e.acked = true, av
+	if e.pend && e.pVer == av {
 		if e.inHeap {
 			s.sched.remove(e)
 		}
 		s.setPend(e, false)
 	}
 	if !e.pend && !e.inflight {
-		e.known = it.Ver
+		e.known = av
 	}
-	s.emitAck(e.path, it.Ver, e.lastSent)
+	s.emitAck(e.path, av, e.lastSent)
 	s.schedule(e) // a newer pending version becomes leaseable
 }
 

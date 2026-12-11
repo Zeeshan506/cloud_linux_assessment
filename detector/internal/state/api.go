@@ -12,6 +12,9 @@
 // Rules the implementation MUST keep:
 //   - Ack(it) clears pending only if pending.Ver == it.Ver; an ack of an older version never
 //     clears a newer pending one (the newer one stays pending).
+//   - Lease identity is Item.Ver as leased: Ack/Release/Drop act on the held lease only if it.Ver
+//     equals the leased version. On Ack the acknowledged version is SentVer (Ver if zero); pending is
+//     cleared iff pending.Ver equals it, so a file sent as a newer v2 clears a pending v2 (no duplicate).
 //   - Observe with Change.StatAt older than the latest observation of that path is ignored
 //     (stale reconcile result must not overwrite a newer live event).
 //   - Observe of a version equal to the last acknowledged/in-flight/pending version is a no-op.
@@ -43,7 +46,8 @@ type Item struct {
 	Path       string
 	Account    string // first path element below the root (fairness key)
 	Reason     string
-	Ver        model.Version // version this lease represents; the client sets it to what it actually sent
+	Ver        model.Version // version this lease represents (lease identity; the client must not change it)
+	SentVer    model.Version // version actually put on the wire; zero means Ver
 	ObservedAt float64
 	Attempts   int
 }

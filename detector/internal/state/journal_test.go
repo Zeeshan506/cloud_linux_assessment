@@ -795,3 +795,54 @@ func TestCorruptSnapshotFallsBackToPrev(t *testing.T) {
 		t.Fatal("baseline after reconcile")
 	}
 }
+
+func TestAckSentVer(t *testing.T) {
+	setup := func() (*JournalStore, *clock, Item, string) {
+		clk := newClock()
+		s := newStore(t, t.TempDir(), clk, nil)
+		path := p("a", "x")
+		obs(s, path, 1, clk.Now())
+		clk.Add(2 * time.Second)
+		it, ok, _ := s.Lease(clk.Now())
+		if !ok {
+			t.Fatal("lease")
+		}
+		return s, clk, it, path
+	}
+	t.Run("a-sent-newer-resolves-and-dedups", func(t *testing.T) {
+		s, clk, it, path := setup()
+		defer s.Close()
+		it.SentVer = ver(2)
+		s.Ack(it)
+		if st := s.Stats(); st.InFlight != 0 || st.Pending != 0 {
+			t.Fatalf("%+v", st)
+		}
+		s.Observe(Change{Path: path, Ver: ver(2), Reason: "modified", StatAt: clk.Now().UnixNano() + 99})
+		if st := s.Stats(); st.Pending != 0 {
+			t.Fatal("Observe(v2) after sending v2 must be a no-op")
+		}
+	})
+	t.Run("b-newer-pending-stays", func(t *testing.T) {
+		s, clk, it, path := setup()
+		defer s.Close()
+		obs(s, path, 3, clk.Now())
+		it.SentVer = ver(2)
+		s.Ack(it)
+		if st := s.Stats(); st.InFlight != 0 || st.Pending != 1 {
+			t.Fatalf("%+v", st)
+		}
+		clk.Add(5 * time.Second)
+		if n, ok, _ := s.Lease(clk.Now()); !ok || n.Ver != ver(3) {
+			t.Fatalf("%+v", n)
+		}
+	})
+	t.Run("c-sent-same-pending-newer", func(t *testing.T) {
+		s, clk, it, path := setup()
+		defer s.Close()
+		obs(s, path, 2, clk.Now())
+		s.Ack(it)
+		if st := s.Stats(); st.InFlight != 0 || st.Pending != 1 {
+			t.Fatalf("%+v", st)
+		}
+	})
+}
