@@ -87,7 +87,7 @@ def main():
     got = {j["path"] for j in jobs}
     missing = sorted(expected - got)
     noise = sorted(p for p in got if not relevant(p, after.get(p, (0, 0, 0, False))[3]) and p in after)
-    lat = sorted(j["acked_at"] - j["observed_at"] for j in jobs if "acked_at" in j)
+    lat = sorted(j["sent_at"] - j["observed_at"] for j in jobs if "sent_at" in j)
     pct = lambda q: round(lat[int(q * (len(lat) - 1))], 3) if lat else None
     print(json.dumps({"scenario": a.scenario, "expected": len(expected), "submitted_unique": len(got),
                       "missing": len(missing), "noise": len(noise), "dup_submissions": len(jobs) - len(got),

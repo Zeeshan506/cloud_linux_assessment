@@ -1,0 +1,184 @@
+// Package pipeline turns normalized filesystem events into scanner jobs:
+// event -> relevance (with +x override) -> settle -> job build -> queue.
+// It never blocks on the scanner: queue.Push is non-blocking.
+package pipeline
+
+import (
+	"context"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"cldetector/internal/filter"
+	"cldetector/internal/job"
+	"cldetector/internal/model"
+	"cldetector/internal/queue"
+)
+
+// CreateSettle is how long a freshly created file waits for its close-write before being
+// submitted anyway (covers hardlinks and files created but never closed promptly).
+const CreateSettle = 500 * time.Millisecond
+
+type pend struct {
+	at       float64   // first observation
+	deadline time.Time // submit by this time if no close-write arrives
+}
+
+// Pipeline holds exec-state tracking and pending (settling) files.
+type Pipeline struct {
+	Root string
+	Q    queue.Queue
+	Logf func(string, ...any)
+
+	mu      sync.Mutex
+	exec    map[string]struct{} // paths known to carry an exec bit (startup scan builds it; NEVER submitted)
+	pending map[string]pend
+
+	Overflows, Events, Submitted, Dropped atomic.Int64
+}
+
+func New(root string, q queue.Queue, logf func(string, ...any)) *Pipeline {
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	return &Pipeline{Root: root, Q: q, Logf: logf, exec: map[string]struct{}{}, pending: map[string]pend{}}
+}
+
+func isExecMode(fi os.FileInfo) bool { return fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0 }
+
+// SeedExecState records already-executable files without submitting anything (AC-07 needs the
+// "before" state to tell a newly gained +x from utime/atime ATTRIB). Runs in the background.
+func (p *Pipeline) SeedExecState(ctx context.Context, walk func(root string, fn func(path string, fi os.FileInfo)) error) {
+	n := 0
+	_ = walk(p.Root, func(path string, fi os.FileInfo) {
+		if ctx.Err() == nil && isExecMode(fi) {
+			p.mu.Lock()
+			p.exec[path] = struct{}{}
+			p.mu.Unlock()
+			n++
+		}
+	})
+	p.Logf("exec-state seeded: %d executable files (no startup submissions)", n)
+}
+
+// Run consumes events until ctx is done or in is closed.
+func (p *Pipeline) Run(ctx context.Context, in <-chan model.Event) {
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev, ok := <-in:
+			if !ok {
+				return
+			}
+			p.handle(ev)
+		case <-tick.C:
+			p.flushDue()
+		}
+	}
+}
+
+func (p *Pipeline) handle(ev model.Event) {
+	p.Events.Add(1)
+	if ev.Kind.Has(model.KindOverflow) {
+		p.Overflows.Add(1)
+		p.Logf("WARNING: kernel event queue OVERFLOW: events were lost; changes may be missed (no reconciliation in Phase 1)")
+		return
+	}
+	if ev.Kind.Has(model.KindDir) {
+		return // directory events carry no scan target; backends emit walk results as file events
+	}
+	fi, err := os.Lstat(ev.Path)
+	if err != nil || !fi.Mode().IsRegular() { // gone, symlink or special: nothing to scan (AC-15/AC-10)
+		p.Dropped.Add(1)
+		p.forget(ev.Path)
+		return
+	}
+	exec := isExecMode(fi)
+
+	if ev.Kind.Has(model.KindAttrib) {
+		// ATTRIB alone cannot tell chmod from utime/atime/link-count: act only on a NEWLY gained exec bit.
+		p.mu.Lock()
+		_, known := p.exec[ev.Path]
+		if exec {
+			p.exec[ev.Path] = struct{}{}
+		} else {
+			delete(p.exec, ev.Path)
+		}
+		p.mu.Unlock()
+		if exec && !known && filter.DocRootOf(ev.Path) != "" {
+			p.submit(ev.Path, model.ReasonModified, ev.At)
+		}
+		return
+	}
+
+	p.mu.Lock()
+	if exec {
+		p.exec[ev.Path] = struct{}{}
+	}
+	p.mu.Unlock()
+	if !filter.Classify(p.Root, ev.Path, exec).Relevant {
+		return
+	}
+	switch {
+	case ev.Kind.Has(model.KindCreate):
+		p.mu.Lock()
+		if _, ok := p.pending[ev.Path]; !ok {
+			p.pending[ev.Path] = pend{at: ev.At, deadline: time.Now().Add(CreateSettle)}
+		}
+		p.mu.Unlock()
+	case ev.Kind.Has(model.KindCloseWrite):
+		p.mu.Lock()
+		pe, was := p.pending[ev.Path]
+		delete(p.pending, ev.Path)
+		p.mu.Unlock()
+		if was {
+			p.submit(ev.Path, model.ReasonCreated, pe.at)
+		} else {
+			p.submit(ev.Path, model.ReasonModified, ev.At)
+		}
+	case ev.Kind.Has(model.KindMovedTo):
+		p.mu.Lock()
+		delete(p.pending, ev.Path)
+		p.mu.Unlock()
+		p.submit(ev.Path, model.ReasonReplaced, ev.At)
+	}
+}
+
+func (p *Pipeline) forget(path string) {
+	p.mu.Lock()
+	delete(p.pending, path)
+	delete(p.exec, path)
+	p.mu.Unlock()
+}
+
+func (p *Pipeline) flushDue() {
+	now := time.Now()
+	var due []string
+	var ats []float64
+	p.mu.Lock()
+	for path, pe := range p.pending {
+		if !now.Before(pe.deadline) {
+			due = append(due, path)
+			ats = append(ats, pe.at)
+			delete(p.pending, path)
+		}
+	}
+	p.mu.Unlock()
+	for i, path := range due {
+		p.submit(path, model.ReasonCreated, ats[i])
+	}
+}
+
+func (p *Pipeline) submit(path, reason string, observed float64) {
+	j, err := job.Build(path, reason, observed)
+	if err != nil {
+		p.Dropped.Add(1) // vanished between event and stat (AC-15)
+		return
+	}
+	p.Q.Push(j)
+	p.Submitted.Add(1)
+}
