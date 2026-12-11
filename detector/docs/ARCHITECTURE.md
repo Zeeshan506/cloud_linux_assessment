@@ -138,3 +138,8 @@ fill (reported loudly, never silent). **Strongest objection:** the persistent ba
 | Fairness (6,000 files in one account, 5 in another, scanner 100 jobs/s) | light account fully acknowledged in 2.1 s (heavy account had 32 of 6,000 sent by then) |
 | Storage failure (state dir on a 256 KB tmpfs, real ENOSPC) | explicit ERROR logged, detector alive, work kept in memory, no silent loss |
 Unit/integration tests: state (65 real SIGKILLs incl. mid-compaction, torn tail, ENOSPC/EIO injection, 100k-job fairness), pacer, reconcile, pipeline, scanner (fake and real stub). Not verified: XFS, arm64 execution, fanotify end-to-end on ext4/Docker (Btrfs bind mounts fall back to inotify), disk-sorted inventory at millions of paths.
+
+## Latency vs the dedup window (measured, steady load, Phase 1 e2e harness on the final build)
+Live (non-baseline) changes: observation -> first send p50 2.00 s, p95 2.06 s, max 2.09 s; observation -> scanner ack p95 2.07 s. The delay is the dedup window itself (`DETECTOR_DEDUP_WINDOW`, default 2 s):
+every isolated change waits one window so that rewrites can coalesce. That sits at the "~2 s" normal-load target, not under it; setting the window to 1 s halves it (rewrites arriving within 1 s still coalesce). Phase 1 delivered in ~1 ms because it did not deduplicate.
+First-launch baseline items are lower priority than live changes (`Change.Priority`), so a baseline of hundreds of thousands of files cannot delay a live change; baseline jobs drain at the pacer rate (obs -> send p95 8.8 s for 192 files at 20 jobs/s).
