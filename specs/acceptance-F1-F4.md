@@ -14,19 +14,22 @@ QA = independent read-only sdd-qa agents (they did not write the code). Evidence
 | 08 case-insensitive | 5 | PASS | FILE.PHP, a.PhP, B.HTACCESS |
 | 09 hardlinks independent | 5 | PASS | write via h2 -> job for h2 only |
 | 10 external symlinks | 5 | PASS | evil.php -> /etc/passwd not submitted |
-| 11 job metadata | 5 | PASS (size/mtime not seen on the wire by QA; unit-tested, units float seconds) |
+| 11 job metadata | 5 | PASS (wire-level: 23,883 proxied lines, 0 invalid, last line per path == final size/mtime) |
 | 12 persistent unix socket | 5 | PASS | one connection (Connects:1 in steady) |
 | 13 busy not lost | 5 | PASS | real stub: ~4.9k busy, all 20000 eventually accepted; real busy acks captured |
 | 14 reconnect + retry | 5 | PASS | scanner killed mid-burst, 0 lost, Connects:3 |
 | 15 missing/invalid paths | 5 | PASS | create-then-delete x50 -> 0 jobs, no crash |
-| 16 overflow reported | 5 | PARTIAL | forced inotify overflow reported as KindOverflow in unit test + WARNING log; real kernel overflow never reproduced end-to-end; fanotify overflow untested |
+| 16 overflow reported | 5 | PASS for inotify (real kernel overflow: SIGSTOP + 40k files -> WARNING + counter=1, detector kept working); fanotify overflow UNTESTED -> keep PARTIAL until priv_e2e.sh runs |
 | 17 ~2s normal latency | 5 | PASS | steady p95 1.4 ms, max 0.59 s |
 | 18 runs in supplied env | 5 | PARTIAL | runs natively against unmodified fixtures + official packaging path; Docker/ext4 fanotify e2e needs your sudo run (priv_e2e.sh) |
 | 19 architecture docs | 5 | PENDING | detector/docs/ARCHITECTURE.md drafted; final review in F6 |
 | 20 partial-write avoidance | 3 | IMPLEMENTED, QA touched settle path only | create waits <=500 ms for close-write |
-| 21 duplicate reduction | 3 | IMPLEMENTED | burst5000 dups 4735 -> 1790 |
-| 22 resources | 3 | evidence pending (see e2e peak_rss_mb) | |
+| 21 duplicate reduction | 3 | MEASURED | 50k incident: 47,580 queued -> 23,883 attempts -> 16,216 accepted (1,057 accepted duplicates over 15,159 unique paths) |
+| 22 resources | 3 | MEASURED | 50k incident: peak RSS 15.9 MB, CPU 12.5 s, queue high-water 13,840, 0 overflows, drain 65.7 s (scanner-bound) |
 | 23 reproducible tests | 3 | IMPLEMENTED | go test ./... ; tests/e2e.py; tools/verify_submission.sh |
 
 Known gaps: fanotify only tested on tmpfs (userns); XFS/overlayfs untested; scanner flap-drop undetectable; unbounded queue; no persistence; reason heuristic.
 Requested from you: (1) accept/reject F1, F2, F3 (per AC above); (2) optionally run `sh <scratchpad>/priv_e2e.sh` for fanotify-on-ext4 e2e evidence (sudo).
+
+## Update T+60 (after human review)
+Oracle now sha256+inode; delivery measured on accepted acks; exec-seeding race fixed + test; wire-level AC-11 check; real overflow e2e; resource experiment complete. Candidate points (NOT awarded until you accept): A 01-15,17 = 80, +AC-16 (inotify) 5 = 85 if you accept the inotify scope; AC-18 partial (ext4 fanotify e2e pending: priv_e2e.sh), AC-19 docs final review pending; B 20-23 = 12 candidate.
