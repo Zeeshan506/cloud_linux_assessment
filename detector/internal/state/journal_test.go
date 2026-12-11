@@ -690,3 +690,159 @@ func TestConcurrentRace(t *testing.T) {
 	close(stop)
 	cw.Wait()
 }
+
+func TestLateAckOfOldVersionKeepsNewerLease(t *testing.T) {
+	clk := newClock()
+	s := newStore(t, t.TempDir(), clk, nil)
+	defer s.Close()
+	path := p("a", "x")
+	obs(s, path, 1, clk.Now())
+	clk.Add(2 * time.Second)
+	old, _, _ := s.Lease(clk.Now())
+	obs(s, path, 2, clk.Now())
+	s.Ack(old)
+	clk.Add(5 * time.Second)
+	cur, ok, _ := s.Lease(clk.Now())
+	if !ok || cur.Ver != ver(2) {
+		t.Fatalf("%+v", cur)
+	}
+	s.Ack(old) // duplicate/late ack of the old version
+	s.Release(old, clk.Now())
+	s.Drop(old)
+	if st := s.Stats(); st.InFlight != 1 {
+		t.Fatalf("late old ack/release/drop resolved the newer lease: %+v", st)
+	}
+	if v, _ := s.Known(path); v != ver(2) {
+		t.Fatalf("known regressed to %v", v)
+	}
+	s.Release(cur, clk.Now().Add(time.Second))
+	clk.Add(2 * time.Second)
+	again, ok, _ := s.Lease(clk.Now())
+	if !ok || again.Ver != ver(2) {
+		t.Fatal("newer version lost after release")
+	}
+}
+
+func TestSyncDirFailureAfterRenameStillSwitchesJournal(t *testing.T) {
+	clk := newClock()
+	dir := t.TempDir()
+	failDir := false
+	s := newStore(t, dir, clk, func(o *Options) {
+		o.JournalMax = 1
+		o.SyncDir = func(d string) error {
+			if failDir {
+				return syscall.EIO
+			}
+			return syncDir(d)
+		}
+	})
+	obs(s, p("a", "x"), 1, clk.Now())
+	failDir = true
+	if err := s.Sync(); err == nil || s.Health() == nil {
+		t.Fatalf("expected health error, got %v", err)
+	}
+	obs(s, p("a", "y"), 1, clk.Now())
+	failDir = false
+	if err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	abandon(s)
+	s2 := newStore(t, dir, clk, nil)
+	defer s2.Close()
+	if _, ok := s2.Known(p("a", "y")); !ok {
+		t.Fatal("record appended after failed dir sync was lost with the old journal generation")
+	}
+	if _, ok := s2.Known(p("a", "x")); !ok {
+		t.Fatal("snapshot content lost")
+	}
+}
+
+func TestCorruptSnapshotFallsBackToPrev(t *testing.T) {
+	clk := newClock()
+	dir := t.TempDir()
+	s := newStore(t, dir, clk, func(o *Options) { o.JournalMax = 1 })
+	obs(s, p("a", "x"), 1, clk.Now())
+	s.Sync() // snapshot 1
+	obs(s, p("a", "y"), 1, clk.Now())
+	s.Close() // final snapshot 2, snapshot.prev = snapshot 1
+	if _, err := os.Stat(filepath.Join(dir, "snapshot.prev")); err != nil {
+		t.Fatal("no snapshot.prev", err)
+	}
+	b, _ := os.ReadFile(filepath.Join(dir, "snapshot"))
+	b[len(b)/2] ^= 0xff
+	os.WriteFile(filepath.Join(dir, "snapshot"), b, 0o600)
+	var logs []string
+	s2 := newStore(t, dir, clk, func(o *Options) { o.Logf = func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) } })
+	if s2.Health() == nil || len(logs) == 0 {
+		t.Fatalf("fallback must be loud: %v %v", s2.Health(), logs)
+	}
+	if s2.Baseline() {
+		t.Fatal("Baseline must be false after fallback")
+	}
+	if _, ok := s2.Known(p("a", "x")); !ok {
+		t.Fatal("prev snapshot content missing")
+	}
+	s2.Close()
+	s3 := newStore(t, dir, clk, nil) // still owes a reconcile until MarkReconciled
+	if s3.Baseline() {
+		t.Fatal("baseline must stay false until a reconcile completes")
+	}
+	s3.MarkReconciled(clk.Now())
+	s3.Close()
+	s4 := newStore(t, dir, clk, nil)
+	defer s4.Close()
+	if !s4.Baseline() {
+		t.Fatal("baseline after reconcile")
+	}
+}
+
+func TestAckSentVer(t *testing.T) {
+	setup := func() (*JournalStore, *clock, Item, string) {
+		clk := newClock()
+		s := newStore(t, t.TempDir(), clk, nil)
+		path := p("a", "x")
+		obs(s, path, 1, clk.Now())
+		clk.Add(2 * time.Second)
+		it, ok, _ := s.Lease(clk.Now())
+		if !ok {
+			t.Fatal("lease")
+		}
+		return s, clk, it, path
+	}
+	t.Run("a-sent-newer-resolves-and-dedups", func(t *testing.T) {
+		s, clk, it, path := setup()
+		defer s.Close()
+		it.SentVer = ver(2)
+		s.Ack(it)
+		if st := s.Stats(); st.InFlight != 0 || st.Pending != 0 {
+			t.Fatalf("%+v", st)
+		}
+		s.Observe(Change{Path: path, Ver: ver(2), Reason: "modified", StatAt: clk.Now().UnixNano() + 99})
+		if st := s.Stats(); st.Pending != 0 {
+			t.Fatal("Observe(v2) after sending v2 must be a no-op")
+		}
+	})
+	t.Run("b-newer-pending-stays", func(t *testing.T) {
+		s, clk, it, path := setup()
+		defer s.Close()
+		obs(s, path, 3, clk.Now())
+		it.SentVer = ver(2)
+		s.Ack(it)
+		if st := s.Stats(); st.InFlight != 0 || st.Pending != 1 {
+			t.Fatalf("%+v", st)
+		}
+		clk.Add(5 * time.Second)
+		if n, ok, _ := s.Lease(clk.Now()); !ok || n.Ver != ver(3) {
+			t.Fatalf("%+v", n)
+		}
+	})
+	t.Run("c-sent-same-pending-newer", func(t *testing.T) {
+		s, clk, it, path := setup()
+		defer s.Close()
+		obs(s, path, 2, clk.Now())
+		s.Ack(it)
+		if st := s.Stats(); st.InFlight != 0 || st.Pending != 1 {
+			t.Fatalf("%+v", st)
+		}
+	})
+}
