@@ -1,0 +1,1 @@
+{"scenario": "dedup-in-window", "rewrites": 100, "paths": 5, "accepted_after_baseline": 5, "latest_version_delivered": true, "busy": 0, "workdir": "/tmp/p2.j4txftli", "PASS": true}

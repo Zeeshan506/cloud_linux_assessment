@@ -1,6 +1,6 @@
 # Phase 2 rationale (CloudLinux Engineering Discovery Challenge)
 
-Submission: `submission.patch` = complete `detector/` tree against the ORIGINAL package baseline `d15f70fbf24535e601f9154a4e1f6e1d409c1c98`,
+Final commit: detector-p2 `b902dad` (binaries from `7b653b3`). Submission: `submission.patch` = complete `detector/` tree against the ORIGINAL package baseline `d15f70fbf24535e601f9154a4e1f6e1d409c1c98`,
 produced by the unmodified `packaging/make-submission.sh` in a scratch clone and re-applied to a fresh baseline clone (tree identical, shipped binaries
 reproduce from source, targeted E2E run on the patched tree). Run: `SEED_TREE=… SCANNER_SOCKET=… detector/run.sh`. Design and measurements: `detector/docs/ARCHITECTURE.md`;
 decision log with rejected alternatives: `ENGINEERING_DECISIONS.md` (D-001 … D-0xx).
@@ -15,7 +15,7 @@ restarts (only changed/new/deleted) and real kernel-queue overflow.
 **Central trade-off:** we keep every recoverable genuine change on local disk and pace the scanner conservatively rather than bound total storage - latency rises under sustained infection and a finite disk can
 fill (surfaced as an explicit health error and ERROR log, never silent), in exchange for no silent loss.
 Evidence (unmodified fixtures, independent sha256/inode/exec ground truth, scanner-ACCEPTED acks, not attempts): 50,000-operation incident - 15,159 changed paths, 0 missed, 0 busy, 15,480 accepted jobs
-(Phase 1: 23,883 attempts, 7,667 busy, 1,057 accepted duplicates), peak RSS 27.5 MB, drain 70 s (scanner-rate bound); SIGKILL + replay, 4-minute scanner outage, offline changes, real kernel overflow
+(Phase 1: 23,883 attempts, 7,667 busy, 1,057 accepted duplicates), peak RSS 27.7 MB, CPU 10.8 s, drain 72 s after the load (scanner-rate bound); SIGKILL + replay, 4-minute scanner outage, offline changes, real kernel overflow
 (40,000 files created while the detector was frozen, all recovered by reconciliation), first-start baseline then unchanged restart (0 resubmitted), fairness (5 light-account files acknowledged in 2.1 s behind 6,000 heavy-account files),
 real ENOSPC on a tiny filesystem (explicit error, detector alive).
 
@@ -38,4 +38,5 @@ coalesced in the incident run), storage-health alerts. Not solved: compaction br
 * An end-to-end oracle based on size+inode (AI harness) - rejected in human review: it misses same-size rewrites; replaced by sha256+inode+exec-gain (D-026). Earlier "duplicate" figures counted busy retries (AI reporting error) and were corrected to accepted duplicates.
 * Trailing-edge debounce and content hashing for dedup, an embedded database, one-file-per-job, and global locks during reconciliation walks (AI alternatives considered in D-030, D-032, D-033) - rejected: starvation of hot files, offline/static-build breakage, inode churn on a stressed host, blocking kernel reads.
 * Sub-agent self-reports ("tests pass", "AC pass") were not accepted as evidence; F1/F2/W1/W2/W3 each needed independent QA, which found real defects in four of five. One agent deviated from instructions (growing the busy hold-off with a periodic 10 % forgiveness instead of a full reset); accepted only because simulation showed 14 episodes/hour with a full reset versus 3 clusters/hour.
+* Latency: an isolated change reaches the scanner about 2.0 s after it happens (p95 2.06 s) because the default dedup window is 2 s; 1 s would halve it. First-launch baseline files are lower priority than live changes.
 * Claims not made: no "zero busy" guarantee under unannounced capacity changes; AC-18/fanotify on ext4 not verified in the supplied Docker topology (Btrfs bind mount falls back to inotify); XFS and arm64 execution unverified.

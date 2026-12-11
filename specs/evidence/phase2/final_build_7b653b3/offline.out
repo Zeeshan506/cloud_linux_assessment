@@ -1,0 +1,1 @@
+{"scenario": "offline-changes", "expected": 7, "accepted_after_restart": 7, "unchanged_resubmitted": 0, "deleted_path_resubmitted": false, "workdir": "/tmp/p2.98mflid6", "PASS": true}

@@ -1,0 +1,1 @@
+{"scenario": "storage-failure", "explicit_error_logged": true, "detector_alive": true, "silent_loss": false, "workdir": "/tmp/p2.oq59fh04", "PASS": true}

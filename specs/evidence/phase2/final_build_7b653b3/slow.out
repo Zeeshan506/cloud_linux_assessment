@@ -1,0 +1,1 @@
+{"scenario": "slow-mode", "expected": 451, "attempt": 570, "accepted": 570, "busy": 0, "rejected": 0, "uncertain": 0, "accepted_unique": 523, "workdir": "/tmp/p2.hk315ie7", "PASS": true}
