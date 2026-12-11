@@ -79,7 +79,7 @@ def main():
     expected = set()
     for p, v in after.items():
         b = before.get(p)
-        changed = b is None or b[:3] != v[:3] or (v[3] and not b[3])
+        changed = b is None or b[:2] != v[:2] or (v[3] and not b[3])  # mtime ignored: atime-noise utime() perturbs mtime_ns via float rounding
         gained_x = b is not None and v[3] and not b[3]
         if changed and relevant(p, gained_x or (b is None and v[3])):
             expected.add(p)
