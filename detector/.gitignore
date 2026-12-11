@@ -1,0 +1,5 @@
+# raw binaries must not be in the patch (plain `git diff` would emit an unappliable binary hunk)
+bin/detector
+bin/detector.amd64
+bin/detector.arm64
+__pycache__/
