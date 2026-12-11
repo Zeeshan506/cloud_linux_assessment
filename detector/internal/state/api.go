@@ -50,7 +50,7 @@ type Item struct {
 
 // Stats are cheap counters for diagnostics (P2-13).
 type Stats struct {
-	Pending, InFlight, Known, Accounts int
+	Pending, InFlight, Known, Accounts            int
 	Observed, Coalesced, Acked, Released, Dropped int64
 	JournalBytes                                  int64
 	Replayed                                      int // pending items recovered at open
