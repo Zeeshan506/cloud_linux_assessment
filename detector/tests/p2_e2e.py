@@ -119,6 +119,8 @@ def expected_changes(before, after):
 
 def finish(env, res, ok):
     env.stop()
+    if env.sc:
+        env.sc.kill()
     res.update(workdir=env.w, PASS=bool(ok))
     print(json.dumps(res))
     return 0 if ok else 1
@@ -263,7 +265,7 @@ def sc_disk(a):  # run inside `unshare -Urm`: tiny tmpfs for the state dir => re
 
 
 def sc_incident(a):
-    env = Env(); env.start_scanner("--rate", str(a.scanner_rate)); env.start_detector(DETECTOR_RATE_INITIAL=a.scanner_rate)
+    env = Env(); env.start_scanner("--rate", str(a.scanner_rate)); env.start_detector(DETECTOR_RATE_INITIAL=a.scanner_rate, DETECTOR_RATE_MAX=a.scanner_rate)
     before = e2e.snap(env.tree); t0 = time.time(); env.load("incident", burst_size=a.burst, burst_duration=2, duration=12)
     t_load = time.time(); exp = expected_changes(before, e2e.snap(env.tree)); ok = env.wait_accepted(exp, a.timeout)
     res = {"scenario": "incident", "expected": len(exp), "drain_s_after_load": round(time.time() - t_load, 1), **env.counts()}
