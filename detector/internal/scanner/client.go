@@ -56,8 +56,17 @@ type Client struct {
 	// Prepare runs before every send (job.Prepare). keep=false drops the job silently.
 	Prepare func(model.Job) (model.Job, bool)
 	Logf    func(format string, args ...any)
+	// OnResult, if set, is told every outcome for a job: "attempt" (written to the socket),
+	// "accepted", "busy", "rejected" or "uncertain" (connection lost before an ack).
+	OnResult func(j model.Job, outcome string)
 
 	sent, accepted, busy, rejected, uncertain, dropped, connects atomic.Int64
+}
+
+func (c *Client) note(j model.Job, outcome string) {
+	if c.OnResult != nil {
+		c.OnResult(j, outcome)
+	}
 }
 
 // Stats returns a snapshot of the counters.
@@ -155,6 +164,7 @@ func (c *Client) session(ctx context.Context, q queue.Queue, conn net.Conn) (hea
 		wg.Wait()
 		for _, p := range inflight { // uncertain: requeue everything unacked
 			c.uncertain.Add(1)
+			c.note(p.j, "uncertain")
 			q.Requeue(p.j)
 		}
 	}()
@@ -258,6 +268,7 @@ func (c *Client) session(ctx context.Context, q queue.Queue, conn net.Conn) (hea
 				return healthy
 			}
 			c.sent.Add(1)
+			c.note(j, "attempt")
 		case a := <-acks:
 			healthy = true
 			if len(inflight) == 0 {
@@ -269,11 +280,13 @@ func (c *Client) session(ctx context.Context, q queue.Queue, conn net.Conn) (hea
 			switch {
 			case a.accepted:
 				c.accepted.Add(1)
+				c.note(p.j, "accepted")
 				if !time.Now().Before(pauseUntil) {
 					streak = 0
 				}
 			case a.reason == "busy":
 				c.busy.Add(1)
+				c.note(p.j, "busy")
 				now := time.Now()
 				if !now.Before(pauseUntil) { // new busy episode
 					streak++
@@ -283,11 +296,13 @@ func (c *Client) session(ctx context.Context, q queue.Queue, conn net.Conn) (hea
 				q.RequeueAfter(p.j, curDelay)
 			case a.reason == "bad_request":
 				c.rejected.Add(1)
+				c.note(p.j, "rejected")
 				c.Logf("scanner: bad_request for %s (%s); dropped, not retried", p.j.Path, fmt.Sprint(p.j.Reason))
 			default:
 				// Unknown rejection: not provably transient. Retrying forever could loop,
 				// so treat like bad_request.
 				c.rejected.Add(1)
+				c.note(p.j, "rejected")
 				c.Logf("scanner: rejected %s: %q; dropped", p.j.Path, a.reason)
 			}
 		}

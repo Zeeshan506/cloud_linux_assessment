@@ -35,8 +35,16 @@ type Pipeline struct {
 	exec    map[string]struct{} // paths known to carry an exec bit (startup scan builds it; NEVER submitted)
 	pending map[string]pend
 
+	// seeding is true until the startup exec inventory finishes. While true, an exec-bit ATTRIB is
+	// always treated as a possible gain: the inventory walk may already have recorded the file
+	// (stat'd after the chmod, before the event was processed), and a miss is worse than a duplicate.
+	seeding atomic.Bool
+
 	Overflows, Events, Submitted, Dropped atomic.Int64
 }
+
+// BeginSeeding must be called before events start flowing and before SeedExecState.
+func (p *Pipeline) BeginSeeding() { p.seeding.Store(true) }
 
 func New(root string, q queue.Queue, logf func(string, ...any)) *Pipeline {
 	if logf == nil {
@@ -50,6 +58,7 @@ func isExecMode(fi os.FileInfo) bool { return fi.Mode().IsRegular() && fi.Mode()
 // SeedExecState records already-executable files without submitting anything (AC-07 needs the
 // "before" state to tell a newly gained +x from utime/atime ATTRIB). Runs in the background.
 func (p *Pipeline) SeedExecState(ctx context.Context, walk func(root string, fn func(path string, fi os.FileInfo)) error) {
+	defer p.seeding.Store(false)
 	n := 0
 	_ = walk(p.Root, func(path string, fi os.FileInfo) {
 		if ctx.Err() == nil && isExecMode(fi) {
@@ -109,7 +118,7 @@ func (p *Pipeline) handle(ev model.Event) {
 			delete(p.exec, ev.Path)
 		}
 		p.mu.Unlock()
-		if exec && !known && filter.DocRootOf(ev.Path) != "" {
+		if exec && (!known || p.seeding.Load()) && filter.DocRootOf(ev.Path) != "" {
 			p.submit(ev.Path, model.ReasonModified, ev.At)
 		}
 		return
