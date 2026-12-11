@@ -140,11 +140,16 @@ def sc_slow(a):
 
 def sc_dedup(a):
     env = Env(); env.start_scanner("--rate", "200"); env.start_detector()
-    before = e2e.snap(env.tree); env.load("dedup-stress", dedup_window_ms=1500, dedup_repeats=20)
-    after = e2e.snap(env.tree); exp = expected_changes(before, after); ok = env.wait_accepted(exp, 30)
-    c = env.counts(); writes = 20 * 5
-    return finish(env, {"scenario": "dedup-in-window", "rewrites": writes, "expected_paths": len(exp), **c},
-                  ok and c["accepted"] < writes * 0.5)
+    base = e2e.snap(env.tree); env.wait_accepted({p for p, v in base.items() if e2e.relevant(p, v[2])}, 60)  # drain baseline first
+    n0 = env.counts()["accepted"]; before = e2e.snap(env.tree)
+    env.load("dedup-stress", dedup_window_ms=1500, dedup_repeats=20)
+    after = e2e.snap(env.tree); exp = expected_changes(before, after); time.sleep(6)
+    n = env.counts()["accepted"] - n0; writes = 20 * 5
+    ev = [e for e in env.events() if e["event"] == "attempt"]
+    last = {e["path"]: e for e in ev}
+    fresh = all(last[p]["size"] == after[p][3] for p in exp if p in last)
+    return finish(env, {"scenario": "dedup-in-window", "rewrites": writes, "paths": len(exp), "accepted_after_baseline": n,
+                        "latest_version_delivered": fresh, "busy": env.counts()["busy"]}, fresh and n <= len(exp) * 3 and n >= len(exp))
 
 
 def sc_genuine(a):
