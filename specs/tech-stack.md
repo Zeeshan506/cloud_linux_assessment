@@ -1,9 +1,9 @@
-# Tech stack (rev 2, replan R1) — provisional until Phase 0 evidence
-- Go (stdlib only, CGO_ENABLED=0 static, linux/amd64) primary for detection/filter/queue/scanner client. Python3 (stdlib) for tests/bench tools only. See D-011..013.
-- Entry: detector/run.sh (POSIX sh, executable) -> exec static Go binary (bin/detector, else decode bin/detector.b64 via python3, else go build). Patch generated with --binary and verified by git apply in fresh clone. Env: SEED_TREE, SCANNER_SOCKET. No hardcoded /home.
-- Backend: fanotify via Go syscall (provisional); inotify fallback. Chosen by Phase 0 probes AND by what works unprivileged/in grader.
-- Scanner: single persistent AF_UNIX connection, NDJSON, acks {path,accepted[,reason]} and verdicts {path,verdict} on the same stream; distinguish by 'accepted' vs 'verdict' key; bad_request is a third ack.
-- Timestamps: fractional unix seconds (float). Fields: path, reason(created|modified|replaced), size, mtime, observed_at.
-- Tests: go test + python3 integration/bench scripts against package fixtures. Fixtures untouched; workdir outside package (./work).
-- Layout: detector/{run.sh,README.md,docs/,go.mod,cmd/detector,internal/{events,discovery,filter,queue,scanner},bin/detector.b64,tests/*.py}
-- Rejected: Python-only core (human decision D-011), third-party deps.
+# Tech stack (rev 3, approved T+24) 
+- Go, stdlib `syscall` only, CGO_ENABLED=0 static; primary for detection, filter, queue, scanner client. Python3 stdlib for tests/bench/support tools only. POSIX sh `run.sh`.
+- Delivery (D-011/D-012b): static linux/amd64 + linux/arm64 binaries shipped as line-wrapped base64 text (`detector/bin/detector.<arch>.b64`); raw binaries gitignored and never in the patch. `run.sh` selects by `uname -m`, decodes with python3 to a private `mktemp -d` (0700), falls back to `go build` if go exists. Submission = the OFFICIAL text-only `make-submission.sh` patch (no --binary needed). Skeleton round-trip (make-submission -> git apply in fresh clone -> run.sh) PASSED at T+9; this is baseline evidence, final submission re-verified at the end.
+- Env contract: SEED_TREE, SCANNER_SOCKET (never hardcode /home). Doc root = path with a `/public_html/` segment; `*.htaccess` pattern.
+- Scanner: one persistent AF_UNIX connection, NDJSON; job {path,reason(created|modified|replaced),size,mtime,observed_at} fractional unix seconds; acks ({accepted}) matched FIFO, verdict lines ({verdict}) distinguished and ignored (verdict consumption out of scope); bad_request is permanent.
+- Backend (D-014/D-018): inotify-first, always-available fallback. fanotify (FAN_MARK_FILESYSTEM + FID|DIR_FID|NAME, via syscall) selected automatically only when init+mark succeed; else inotify with logged reason. Verified: ext4 loop (privileged root) fs marks, DFID_NAME, FAN_UNLIMITED_QUEUE init all OK; Btrfs (host and docker /work bind mount) fs marks => EXDEV => inotify; userns+tmpfs OK. XFS unverified (no mkfs.xfs). FAN_UNLIMITED_QUEUE is opt-in only (unbounded kernel memory).
+- Tests: `go test ./...`; fanotify tests via `unshare -Urm` + tmpfs; python3 integration scripts against package fixtures (seed/scanner/load) run from ./work (outside package).
+- Layout: detector/{run.sh,README.md,go.mod,cmd/detector,internal/{model,events,filter,job,queue,scanner},bin/*.b64,tools/build.sh,docs/}.
+- Rejected: Python-only core, third-party deps, x/sys (offline), raw binaries in patch.
