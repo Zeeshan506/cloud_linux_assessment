@@ -294,6 +294,7 @@ func TestDuplicatePathsInFlightMatchedFIFO(t *testing.T) {
 		return []string{ackOK(j.Path)}, false
 	})
 	q := queue.New()
+	q.NoCoalesce = true // same path must stay queued 5 times to test FIFO ack matching
 	c := fastClient(f.sock)
 	for i := 1; i <= 5; i++ {
 		j := jobN(0)

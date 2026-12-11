@@ -27,22 +27,35 @@ type Queue interface {
 	HighWater() int                              // maximum Len observed
 }
 
-// Mem is an unbounded in-memory FIFO implementing Queue. Duplicates are kept.
+// Mem is an unbounded in-memory FIFO implementing Queue. A path that is already waiting
+// (queued, not yet handed to the scanner client) is not queued twice: the client revalidates
+// path/size/mtime at send time, so the single waiting entry already covers every change that
+// happened before it is sent. A path whose job is in flight or delayed (busy backoff) is NOT
+// covered, so a change arriving then is queued again: no change is ever lost (AC-21 vs AC-13).
 type Mem struct {
 	mu      sync.Mutex
 	items   []model.Job
 	head    int
-	delayed int
-	high    int
-	wake    chan struct{}
+	waiting map[string]struct{}
+	// NoCoalesce keeps duplicate waiting paths (tests that need same-path jobs in flight).
+	NoCoalesce bool
+	delayed    int
+	high       int
+	wake       chan struct{}
 }
 
 // New returns an empty in-memory queue.
-func New() *Mem { return &Mem{wake: make(chan struct{}, 1)} }
+func New() *Mem { return &Mem{wake: make(chan struct{}, 1), waiting: map[string]struct{}{}} }
 
 func (q *Mem) lenLocked() int { return len(q.items) - q.head + q.delayed }
 
 func (q *Mem) pushLocked(j model.Job) {
+	if !q.NoCoalesce {
+		if _, dup := q.waiting[j.Path]; dup {
+			return
+		}
+		q.waiting[j.Path] = struct{}{}
+	}
 	q.items = append(q.items, j)
 	if n := q.lenLocked(); n > q.high {
 		q.high = n
@@ -85,6 +98,7 @@ func (q *Mem) Next(ctx context.Context) (model.Job, error) {
 		q.mu.Lock()
 		if q.head < len(q.items) {
 			j := q.items[q.head]
+			delete(q.waiting, j.Path) // no-op under NoCoalesce
 			q.items[q.head] = model.Job{}
 			q.head++
 			if q.head > 1024 && q.head*2 > len(q.items) {

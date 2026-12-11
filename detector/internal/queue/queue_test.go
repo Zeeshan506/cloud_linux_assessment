@@ -10,10 +10,10 @@ import (
 	"cldetector/internal/model"
 )
 
-func TestFIFOAndDuplicates(t *testing.T) {
+func TestFIFOManyPaths(t *testing.T) {
 	q := New()
 	for i := 0; i < 5000; i++ {
-		q.Push(model.Job{Path: "p", Size: int64(i)})
+		q.Push(model.Job{Path: "p" + strconv.Itoa(i), Size: int64(i)})
 	}
 	if q.Len() != 5000 || q.HighWater() != 5000 {
 		t.Fatalf("len=%d hw=%d", q.Len(), q.HighWater())
@@ -106,5 +106,23 @@ func TestConcurrentNoLossNoBlock(t *testing.T) {
 	cw.Wait()
 	if len(seen) != n {
 		t.Fatalf("got %d of %d", len(seen), n)
+	}
+}
+
+func TestCoalesceWaitingPathOnly(t *testing.T) {
+	q := New()
+	q.Push(model.Job{Path: "/a"})
+	q.Push(model.Job{Path: "/a"}) // covered by the waiting entry
+	q.Push(model.Job{Path: "/b"})
+	if q.Len() != 2 {
+		t.Fatalf("len=%d want 2", q.Len())
+	}
+	j, _ := q.Next(context.Background()) // /a now in flight, no longer waiting
+	if j.Path != "/a" {
+		t.Fatalf("got %s", j.Path)
+	}
+	q.Push(model.Job{Path: "/a"}) // change after send must be queued again
+	if q.Len() != 2 {
+		t.Fatalf("len=%d want 2 after re-push of in-flight path", q.Len())
 	}
 }
