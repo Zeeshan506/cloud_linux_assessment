@@ -1,0 +1,128 @@
+package main
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"time"
+
+	"cldetector/internal/model"
+	"cldetector/internal/state"
+)
+
+func heap() float64 {
+	runtime.GC()
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return float64(m.HeapAlloc) / (1 << 20)
+}
+func dirSize(d string) int64 {
+	var n int64
+	filepath.WalkDir(d, func(p string, e fs.DirEntry, err error) error {
+		if err == nil && !e.IsDir() {
+			if i, e2 := e.Info(); e2 == nil {
+				n += i.Size()
+			}
+		}
+		return nil
+	})
+	return n
+}
+
+func main() {
+	mode := os.Args[1]
+	if mode == "walk" {
+		root := os.Args[2]
+		t := time.Now()
+		files, dirs := 0, 0
+		filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				dirs++
+			} else {
+				files++
+			}
+			if d.Type().IsRegular() {
+				d.Info()
+			}
+			return nil
+		})
+		el := time.Since(t).Seconds()
+		fmt.Printf("walk %s: files=%d dirs=%d in %.2fs = %.0f entries/s (warm cache, lstat of every file)\n", root, files, dirs, el, float64(files+dirs)/el)
+		return
+	}
+	n, _ := strconv.Atoi(os.Args[2])
+	dir, _ := os.MkdirTemp("", "memprobe")
+	defer os.RemoveAll(dir)
+	root := "/srv/home"
+	now := time.Now()
+	st, err := state.Open(dir+"/state", root, state.Options{Now: func() time.Time { return now.Add(24 * time.Hour) }, JournalMax: 1 << 40})
+	if err != nil {
+		panic(err)
+	}
+	base := heap()
+	path := func(i int) string { // ~ 85-char realistic doc-root path
+		return fmt.Sprintf("%s/u%05d/public_html/wp-content/plugins/plugin-%03d/includes/mod_%07d.php", root, i%2000, (i/2000)%500, i)
+	}
+	t0 := time.Now()
+	for i := 0; i < n; i++ {
+		st.Observe(state.Change{Path: path(i), Ver: model.Version{Dev: 1, Ino: uint64(i + 1), Size: 4096, MtimeNs: int64(i) + 1}, Reason: "created", ObservedAt: 1, StatAt: int64(i) + 1, Priority: 1})
+	}
+	obs := time.Since(t0)
+	afterPending := heap()
+	t1 := time.Now()
+	acked := 0
+	for {
+		it, ok, _ := st.Lease(now.Add(48 * time.Hour))
+		if !ok {
+			break
+		}
+		st.Ack(it)
+		acked++
+	}
+	lease := time.Since(t1)
+	afterAck := heap()
+	st.Sync()
+	if b, e := os.ReadFile("/proc/self/status"); e == nil {
+		for _, l := range splitLines(string(b)) {
+			if len(l) > 6 && (l[:6] == "VmHWM:" || l[:6] == "VmRSS:") {
+				fmt.Println(l)
+			}
+		}
+	}
+	jsz := dirSize(dir + "/state")
+	// force compaction by closing (snapshot) and reopen
+	t2 := time.Now()
+	st.Close()
+	closeT := time.Since(t2)
+	ssz := dirSize(dir + "/state")
+	t3 := time.Now()
+	st2, err := state.Open(dir+"/state", root, state.Options{})
+	if err != nil {
+		panic(err)
+	}
+	reopen := time.Since(t3)
+	afterReopen := heap()
+	fmt.Printf("n=%d heap base=%.1fMB | pending=%.1fMB (%.0f B/path) | acked-known=%.1fMB (%.0f B/path) | reopen=%.1fMB (%.0f B/path)\n", n, base, afterPending-base, (afterPending-base)*(1<<20)/float64(n), afterAck-base, (afterAck-base)*(1<<20)/float64(n), afterReopen-base, (afterReopen-base)*(1<<20)/float64(n))
+	fmt.Printf("observe %d paths %.2fs (%.0f/s); lease+ack %d in %.2fs (%.0f/s); state-dir bytes after sync=%.1fMB (%.0f B/path journal, journal covers OBS+ACK); after close(snapshot)=%.1fMB (%.0f B/path); close(compaction)=%.2fs; reopen(replay)=%.2fs\n",
+		n, obs.Seconds(), float64(n)/obs.Seconds(), acked, lease.Seconds(), float64(acked)/lease.Seconds(), float64(jsz)/(1<<20), float64(jsz)/float64(n), float64(ssz)/(1<<20), float64(ssz)/float64(n), closeT.Seconds(), reopen.Seconds())
+	st2.Close()
+}
+
+func splitLines(s string) []string {
+	var out []string
+	st := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == 10 {
+			out = append(out, s[st:i])
+			st = i + 1
+		}
+	}
+	return out
+}
