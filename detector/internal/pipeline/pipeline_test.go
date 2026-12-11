@@ -1,22 +1,21 @@
 package pipeline
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"cldetector/internal/model"
-	"cldetector/internal/queue"
+	"cldetector/internal/state"
 )
 
-func setup(t *testing.T) (string, *Pipeline, *queue.Mem) {
+func setup(t *testing.T) (string, *Pipeline, *fakeStore) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "u1", "public_html", "wp-content", "cache"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	q := queue.New()
+	q := newFake()
 	return root, New(root, q, t.Logf), q
 }
 
@@ -30,19 +29,7 @@ func write(t *testing.T, p string, mode os.FileMode) {
 	}
 }
 
-func drain(q *queue.Mem) []model.Job {
-	var out []model.Job
-	for q.Len() > 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		j, err := q.Next(ctx)
-		cancel()
-		if err != nil {
-			break
-		}
-		out = append(out, j)
-	}
-	return out
-}
+func drain(q *fakeStore) []state.Change { return q.take() }
 
 func TestExecGainOverridesExclusionsAndUtimeIgnored(t *testing.T) {
 	root, p, q := setup(t)
@@ -67,16 +54,14 @@ func TestSeededExecStateSuppressesUtimeButNotNewGain(t *testing.T) {
 	root, p, q := setup(t)
 	f := filepath.Join(root, "u1", "public_html", "run.php")
 	write(t, f, 0o755)
-	p.SeedExecState(context.Background(), func(r string, fn func(string, os.FileInfo)) error {
-		fi, _ := os.Lstat(f)
-		fn(f, fi)
-		return nil
-	})
+	p.BeginSeeding()
+	p.SeedExec(f)
+	p.EndSeeding()
 	p.handle(model.Event{Kind: model.KindAttrib, Path: f})
 	if n := len(drain(q)); n != 0 {
 		t.Fatalf("pre-existing +x file re-submitted on ATTRIB: %d", n)
 	}
-	if q.Len() != 0 {
+	if len(drain(q)) != 0 {
 		t.Fatal("startup seeding must never submit")
 	}
 }
@@ -86,7 +71,7 @@ func TestCreateThenCloseWriteIsOneCreatedJob(t *testing.T) {
 	f := filepath.Join(root, "u1", "public_html", "new.PHP")
 	write(t, f, 0o644)
 	p.handle(model.Event{Kind: model.KindCreate, Path: f, At: 5})
-	if q.Len() != 0 {
+	if len(q.take()) != 0 {
 		t.Fatal("create must wait for close-write")
 	}
 	p.handle(model.Event{Kind: model.KindCloseWrite, Path: f, At: 6})
@@ -102,7 +87,7 @@ func TestCreateWithoutCloseFlushesAfterSettle(t *testing.T) {
 	write(t, f, 0o644)
 	p.handle(model.Event{Kind: model.KindCreate, Path: f})
 	p.flushDue()
-	if q.Len() != 0 {
+	if len(q.take()) != 0 {
 		t.Fatal("flushed before settle")
 	}
 	p.mu.Lock()
@@ -128,8 +113,17 @@ func TestIrrelevantVanishedDirAndOverflow(t *testing.T) {
 		t.Fatalf("expected no jobs, got %d", n)
 	}
 	p.handle(model.Event{Kind: model.KindOverflow})
-	if p.Overflows.Load() != 1 || q.Len() != 0 {
-		t.Fatal("overflow must be counted and never queued")
+	if p.Overflows.Load() != 1 || len(q.take()) != 0 {
+		t.Fatal("overflow must be counted and never observed")
+	}
+	if len(q.DeletedP) != 1 || filepath.Base(q.DeletedP[0]) != "gone.php" {
+		t.Fatalf("vanished file must be Deleted: %v", q.DeletedP)
+	}
+	tr := &fakeTrig{}
+	p.Reconcile = tr
+	p.handle(model.Event{Kind: model.KindOverflow})
+	if tr.n != 1 {
+		t.Fatalf("overflow must trigger reconcile, got %d", tr.n)
 	}
 }
 
@@ -138,7 +132,7 @@ func TestMovedToIsReplaced(t *testing.T) {
 	f := filepath.Join(root, "u1", "public_html", "m.js")
 	write(t, f, 0o644)
 	p.handle(model.Event{Kind: model.KindMovedTo, Path: f})
-	if js := drain(q); len(js) != 1 || js[0].Reason != model.ReasonReplaced || js[0].Size != 1 {
+	if js := drain(q); len(js) != 1 || js[0].Reason != model.ReasonReplaced || js[0].Ver.Size != 1 {
 		t.Fatalf("got %+v", js)
 	}
 }
@@ -157,9 +151,56 @@ func TestExecGainDuringSeedingNotSuppressedByInventory(t *testing.T) {
 	if js := drain(q); len(js) != 1 {
 		t.Fatalf("exec gain during seeding suppressed: %+v", js)
 	}
-	p.SeedExecState(context.Background(), func(string, func(string, os.FileInfo)) error { return nil }) // finishes seeding
+	p.EndSeeding()
 	p.handle(model.Event{Kind: model.KindAttrib, Path: f})
 	if n := len(drain(q)); n != 0 {
 		t.Fatalf("after seeding a known-exec file must not resubmit, got %d", n)
+	}
+}
+
+type fakeTrig struct{ n int }
+
+func (f *fakeTrig) Trigger(string) { f.n++ }
+
+func TestSubmitStampsStatAtAndVersion(t *testing.T) {
+	root, p, q := setup(t)
+	f := filepath.Join(root, "u1", "public_html", "v.php")
+	write(t, f, 0o644)
+	before := time.Now().UnixNano()
+	p.handle(model.Event{Kind: model.KindCloseWrite, Path: f, At: 7})
+	cs := drain(q)
+	if len(cs) != 1 || cs[0].StatAt < before || cs[0].Ver.Size != 1 || cs[0].ObservedAt != 7 {
+		t.Fatalf("got %+v", cs)
+	}
+}
+
+func TestSeedExecSkipsPathsTouchedByLiveEventsWhileSeeding(t *testing.T) {
+	root, p, q := setup(t)
+	f := filepath.Join(root, "u1", "public_html", "run.php")
+	write(t, f, 0o755)
+	p.BeginSeeding()
+	_ = os.Chmod(f, 0o644)
+	p.handle(model.Event{Kind: model.KindAttrib, Path: f}) // live chmod -x
+	p.SeedExec(f)                                          // walk's stale lstat said +x
+	p.EndSeeding()
+	drain(q)
+	_ = os.Chmod(f, 0o755)
+	p.handle(model.Event{Kind: model.KindAttrib, Path: f})
+	if len(drain(q)) != 1 {
+		t.Fatal("stale seed re-marked file exec, so later +x gain was missed")
+	}
+}
+
+func TestSubmitSymlinkReplacementDeletes(t *testing.T) {
+	root, p, q := setup(t)
+	f := filepath.Join(root, "u1", "public_html", "s.php")
+	write(t, f, 0o644)
+	p.handle(model.Event{Kind: model.KindCloseWrite, Path: f})
+	drain(q)
+	os.Remove(f)
+	os.Symlink("/etc/hostname", f)
+	p.submit(f, model.ReasonModified, 1)
+	if len(q.DeletedP) == 0 {
+		t.Fatal("symlink replacement must Delete")
 	}
 }
