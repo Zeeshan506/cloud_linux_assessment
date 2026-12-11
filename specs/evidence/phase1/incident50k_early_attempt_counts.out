@@ -1,0 +1,3 @@
+scenario=incident ops=50120 relevant=50020 noise=100 needles=1 in 12.4s
+detector.log: ['2026/12/12 02:11:18.756246 backend: fanotify unavailable (fanotify_mark(FILESYSTEM): operation not permitted); falling back to inotify', '2026/12/12 02:11:18.756327 backend=inotify tree=/tmp/e2e.v5ng0s1g/home socket=/tmp/e2e.v5ng0s1g/run/scanner/intake.sock']
+{"scenario": "incident", "expected": 15159, "submitted_unique": 15159, "missing": 0, "noise": 0, "dup_submissions": 7570, "lat_p50": 31.432, "lat_p95": 67.524, "lat_max": 74.155, "workdir": "/tmp/e2e.v5ng0s1g", "peak_rss_mb": 18.1, "cpu_s": 13.92}
