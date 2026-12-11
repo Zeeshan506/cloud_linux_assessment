@@ -221,3 +221,64 @@ func TestInotifyForcedOverflowReported(t *testing.T) {
 	close(gate)
 	waitFor(t, "overflow event", func() bool { return c.count(model.KindOverflow) >= 1 })
 }
+
+// QA fix 2: a dir moved out and recreated at the same path inside the pending window keeps
+// its fresh watches; the moved-out subtree stops emitting immediately.
+func TestInotifyMoveOutThenRecreateSamePath(t *testing.T) {
+	root := tmpRoot(t)
+	out := tmpRoot(t)
+	mkdirs(t, root+"/d/sub")
+	c, _ := startBackend(t, &Inotify{}, root, nil)
+	if err := os.Rename(root+"/d", out+"/d"); err != nil {
+		t.Fatal(err)
+	}
+	mkdirs(t, root+"/d")
+	time.Sleep(100 * time.Millisecond)
+	write(t, root+"/d/f.php", "x")
+	waitFor(t, "write in recreated dir", func() bool { return c.has(root+"/d/f.php", model.KindCloseWrite) })
+	time.Sleep(700 * time.Millisecond) // old pending entry expires
+	write(t, root+"/d/g.php", "x")
+	waitFor(t, "write after pending expiry", func() bool { return c.has(root+"/d/g.php", model.KindCloseWrite) })
+	write(t, out+"/d/sub/o.php", "x") // moved-out subtree: must not surface under root
+	write(t, root+"/marker2", "x")
+	waitFor(t, "marker2", func() bool { return c.has(root+"/marker2", model.KindCloseWrite) })
+	for _, e := range c.snapshot() {
+		if e.Path == root+"/d/sub/o.php" {
+			t.Fatalf("event for moved-out subtree: %v", e)
+		}
+	}
+}
+
+// QA fix 4: root that is itself a symlink is watched via its target, reported under given root.
+func TestInotifySymlinkRoot(t *testing.T) {
+	real := tmpRoot(t)
+	mkdirs(t, real+"/s")
+	link := tmpRoot(t) + "/rootlink"
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := startBackend(t, &Inotify{}, link, nil)
+	write(t, link+"/s/a.php", "x")
+	waitFor(t, "event under given root", func() bool { return c.has(link+"/s/a.php", model.KindCloseWrite) })
+}
+
+// QA fix 3: Run returns promptly after cancel even with walks in flight.
+func TestInotifyCancelStopsWalkers(t *testing.T) {
+	root := tmpRoot(t)
+	src := tmpRoot(t)
+	for i := 0; i < 200; i++ {
+		mkdirs(t, fmt.Sprintf("%s/d/%d", src, i))
+		write(t, fmt.Sprintf("%s/d/%d/f", src, i), "x")
+	}
+	ctx, cancel := ctxCancel()
+	done := make(chan struct{})
+	go func() { (&Inotify{}).Run(ctx, root, make(chan model.Event)); close(done) }()
+	time.Sleep(200 * time.Millisecond)
+	os.Rename(src+"/d", root+"/d")
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+}
