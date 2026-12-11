@@ -1,0 +1,1 @@
+{"scenario": "dedup-in-window", "rewrites": 100, "expected_paths": 5, "attempt": 195, "accepted": 195, "busy": 0, "rejected": 0, "uncertain": 0, "accepted_unique": 192, "workdir": "/tmp/p2.daep7wrh", "PASS": false}

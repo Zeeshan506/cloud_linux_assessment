@@ -1,0 +1,1 @@
+{"scenario": "scanner-outage", "outage_s": 240.0, "expected": 186, "state_bytes_during_outage": 67415, "attempt": 276, "accepted": 276, "busy": 0, "rejected": 0, "uncertain": 0, "accepted_unique": 271, "workdir": "/tmp/p2.qqtq5crk", "PASS": true}
