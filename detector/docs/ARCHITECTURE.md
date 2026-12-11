@@ -101,7 +101,8 @@ and, independent of kernel reading, `reconcile (startup | restart | overflow wal
 The scanner never announces capacity and an acknowledgement only means *intake*, so `busy` is the only capacity signal. The pacer starts conservatively
 (`DETECTOR_RATE_INITIAL`, default 20 jobs/s = scanner slow mode), probes upward slowly while a real backlog exists, halves on a busy episode, remembers the ceiling that
 caused it, waits exponentially longer before the next probe, and never exceeds `DETECTOR_RATE_MAX`. **Setting `DETECTOR_RATE_MAX` to the scanner's configured rate gives zero busy
-at stable capacity** (asserted by a test; it never probes above it). Without it, a few probing busy episodes with decaying frequency are expected. An unannounced capacity drop can still
+at stable capacity in our tests** (asserted by a test and seen in the 50k incident run): the pacer never probes above it. This is not an absolute guarantee: the token bucket allows a
+small burst (5), so a 1-second window can carry the cap plus 5, which only stays busy-free because the scanner's intake queue (1000 in the stub) absorbs it. The 10-minute relax rule only loosens the remembered ceiling by 10 %, it never forgets it. Without it, a few probing busy episodes with decaying frequency are expected. An unannounced capacity drop can still
 produce busy: the job is retained, the rate drops, and it is retried - zero busy cannot be promised under arbitrary unannounced changes. Connection loss releases every in-flight job and
 reconnects with capped exponential backoff and rate-limited logging.
 
