@@ -1,1 +1,1 @@
-{"scenario": "sigkill-replay", "expected": 1002, "accepted_before_kill": 394, "attempt": 1213, "accepted": 1213, "busy": 0, "rejected": 0, "uncertain": 0, "accepted_unique": 1074, "workdir": "/tmp/p2.l9kwverk", "PASS": true}
+{"scenario": "sigkill-replay", "expected": 1002, "accepted_before_kill": 395, "attempt": 1212, "accepted": 1212, "busy": 0, "rejected": 0, "uncertain": 0, "accepted_unique": 1074, "workdir": "/tmp/p2.wlnr9eb2", "PASS": true}

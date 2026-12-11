@@ -1,0 +1,1 @@
+{"scenario": "sigkill-replay", "expected": 1002, "accepted_before_kill": 398, "attempt": 1212, "accepted": 1212, "busy": 0, "rejected": 0, "uncertain": 0, "accepted_unique": 1074, "workdir": "/tmp/p2.83f9jye3", "PASS": true}

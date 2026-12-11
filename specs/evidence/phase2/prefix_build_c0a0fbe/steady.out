@@ -1,0 +1,1 @@
+{"scenario": "steady", "expected": 58, "attempt": 243, "accepted": 243, "busy": 0, "rejected": 0, "uncertain": 0, "accepted_unique": 210, "workdir": "/tmp/p2.ftgtk4ei", "PASS": true}

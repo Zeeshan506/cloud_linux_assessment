@@ -1,1 +1,1 @@
-{"scenario": "offline-changes", "expected": 7, "accepted_after_restart": 7, "unchanged_resubmitted": 0, "deleted_path_resubmitted": false, "workdir": "/tmp/p2.it8t_ajs", "PASS": true}
+{"scenario": "offline-changes", "expected": 7, "accepted_after_restart": 7, "unchanged_resubmitted": 0, "deleted_path_resubmitted": false, "workdir": "/tmp/p2.75vf23dc", "PASS": true}

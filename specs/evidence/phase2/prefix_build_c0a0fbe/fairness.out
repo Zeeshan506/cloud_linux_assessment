@@ -1,1 +1,1 @@
-{"scenario": "fairness", "heavy_files": 6000, "light_ack_latency_s": 2.11, "heavy_accepted_by_then": 33, "workdir": "/tmp/p2.shm8sxbt", "PASS": true}
+{"scenario": "fairness", "heavy_files": 6000, "light_ack_latency_s": 2.11, "heavy_accepted_by_then": 32, "workdir": "/tmp/p2.ls4g3ogk", "PASS": true}
