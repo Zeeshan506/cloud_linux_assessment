@@ -49,6 +49,8 @@ class Env:
         self.runs += 1
         e = dict(os.environ, SEED_TREE=self.tree, SCANNER_SOCKET=self.sock, DETECTOR_JOBLOG=self.jl,
                  DETECTOR_STATE_DIR=self.state, **{k: str(v) for k, v in env.items()})
+        if os.environ.get("P2_DEFAULT_STATE"):  # exercise the default per-root state dir like a grader would
+            e.pop("DETECTOR_STATE_DIR", None)
         self.det = subprocess.Popen([f"{DET}/run.sh"], env=e, stderr=open(f"{self.w}/detector.{self.runs}.log", "w"))
         time.sleep(float(env.get("WARMUP", 2)) if "WARMUP" in env else 2)
         return self.det
