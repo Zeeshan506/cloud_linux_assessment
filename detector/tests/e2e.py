@@ -69,6 +69,15 @@ def main():
                 "--burst-size", str(a.burst_size), "--burst-duration", "2"]
     subprocess.run(cmd, check=True)
     time.sleep(a.settle)
+    res = {}
+    try:  # resource evidence (AC-22): peak RSS + CPU seconds of the detector process (child of run.sh)
+        pid = int(subprocess.run(["pgrep", "-P", str(det.pid), "-f", "detector"], capture_output=True, text=True).stdout.split()[0])
+        st = open(f"/proc/{pid}/status").read()
+        res["peak_rss_mb"] = round(int(re.search(r"VmHWM:\s+(\d+)", st).group(1)) / 1024, 1)
+        f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+        res["cpu_s"] = round((int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK"), 2)
+    except Exception as e:
+        res["res_err"] = str(e)
     det.send_signal(signal.SIGTERM)
     try:
         det.wait(10)
@@ -95,7 +104,7 @@ def main():
         pass
     print(json.dumps({"scenario": a.scenario, "expected": len(expected), "submitted_unique": len(got),
                       "missing": len(missing), "noise": len(noise), "dup_submissions": len(jobs) - len(got),
-                      "lat_p50": pct(.5), "lat_p95": pct(.95), "lat_max": pct(1), "workdir": w}))
+                      "lat_p50": pct(.5), "lat_p95": pct(.95), "lat_max": pct(1), "workdir": w, **res}))
     for m in missing[:10]:
         print("MISSING", m)
     for n in noise[:10]:
