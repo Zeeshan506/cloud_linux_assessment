@@ -44,6 +44,7 @@ type Item struct {
 	Account    string // first path element below the root (fairness key)
 	Reason     string
 	Ver        model.Version // version this lease represents; the client sets it to what it actually sent
+	SentVer    model.Version // version actually put on the wire; zero means Ver
 	ObservedAt float64
 	Attempts   int
 }

@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -31,6 +32,7 @@ type msItem struct {
 	retryAt        time.Time
 	state          string // pending|inflight|acked|dropped
 	releases, acks int
+	sent           model.Version
 }
 
 func newMemSource(paths []string) *memSource {
@@ -77,6 +79,13 @@ func (s *memSource) Ack(it state.Item) {
 		s.dupLease++
 	}
 	m.state, m.acks = "acked", m.acks+1
+	if it.Ver != m.it.Ver {
+		s.dupLease++ // lease identity must be untouched
+	}
+	m.sent = it.SentVer
+	if m.sent == (model.Version{}) {
+		m.sent = it.Ver
+	}
 }
 func (s *memSource) Release(it state.Item, at time.Time) {
 	s.mu.Lock()
@@ -299,7 +308,7 @@ func TestSourceStableCapacity(t *testing.T) {
 	waitUntil(t, 120*time.Second, "delivery", func() bool { return src.count("acked") == n })
 	t.Logf("R=%d n=%d took %v busy=%d pacer=%+v", R, n, time.Since(start).Round(time.Second), st.busy.Load(), p.Stats())
 	checkNoLoss(t, src, st, n)
-	if b := st.busy.Load(); b > 150 {
+	if b := st.busy.Load(); b > 100 {
 		t.Errorf("busy=%d, want a small bound", b)
 	}
 }
@@ -436,4 +445,116 @@ func TestSourceGoneDropped(t *testing.T) {
 	src := newMemSource(ps)
 	startSrc(t, srcClient(st.sock), src, pacer.New(pacer.Config{Initial: 100}))
 	waitUntil(t, 10*time.Second, "done", func() bool { return src.count("acked") == 3 && src.count("dropped") == 1 })
+}
+
+func TestSourceRateMaxEqualsCapacityZeroBusy(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long")
+	}
+	const n, R = 15000, 100
+	st := newStub(t, R, 1000)
+	src := newMemSource(mkFiles(t, n))
+	p := pacer.New(pacer.Config{Initial: 20, Max: R}) // DETECTOR_RATE_MAX = scanner rate
+	startSrc(t, srcClient(st.sock), src, p)
+	waitUntil(t, 300*time.Second, "delivery", func() bool { return src.count("acked") == n })
+	t.Logf("RATE_MAX=R=100 n=%d: busy=%d pacer=%+v", n, st.busy.Load(), p.Stats())
+	checkNoLoss(t, src, st, n)
+	if st.busy.Load() != 0 {
+		t.Fatalf("GUARANTEE violated: busy=%d with RATE_MAX == scanner rate", st.busy.Load())
+	}
+}
+
+func TestSourceTransientErrorReleasedNotDropped(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores permissions")
+	}
+	st := newStub(t, 1000, 1000)
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "d")
+	os.Mkdir(sub, 0o755)
+	f := filepath.Join(sub, "x.php")
+	os.WriteFile(f, []byte("x"), 0o644)
+	os.Chmod(sub, 0) // lstat => EACCES
+	defer os.Chmod(sub, 0o755)
+	src := newMemSource([]string{f})
+	startSrc(t, srcClient(st.sock), src, pacer.New(pacer.Config{Initial: 100}))
+	waitUntil(t, 5*time.Second, "release", func() bool { src.mu.Lock(); defer src.mu.Unlock(); return src.items[0].releases > 0 })
+	if src.count("dropped") != 0 {
+		t.Fatal("transient error dropped the item")
+	}
+	os.Chmod(sub, 0o755)
+	waitUntil(t, 15*time.Second, "delivery after recovery", func() bool { return src.count("acked") == 1 })
+}
+
+func TestSourceSymlinkWireMetadataAndSentVer(t *testing.T) {
+	st := newStub(t, 1000, 1000)
+	ps := mkFiles(t, 1)
+	src := newMemSource(ps)
+	src.items[0].it.Ver = model.Version{Ino: 42, Size: 7} // lease identity differs from disk
+	startSrc(t, srcClient(st.sock), src, pacer.New(pacer.Config{Initial: 100}))
+	waitUntil(t, 5*time.Second, "ack", func() bool { return src.count("acked") == 1 })
+	src.mu.Lock()
+	defer src.mu.Unlock()
+	if src.items[0].it.Ver != (model.Version{Ino: 42, Size: 7}) || src.dupLease != 0 {
+		t.Fatalf("lease Ver was modified (dup=%d)", src.dupLease)
+	}
+	if src.items[0].sent.Size != 1 || src.items[0].sent.Ino == 0 {
+		t.Fatalf("SentVer not from disk: %+v", src.items[0].sent)
+	}
+}
+
+func TestSourceCancelReleasesInflightNoLeak(t *testing.T) {
+	dir, _ := os.MkdirTemp("", "mute")
+	defer os.RemoveAll(dir)
+	sock := filepath.Join(dir, "s.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var got atomic.Int64
+	go func() { // reads, never acks
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				sc := bufio.NewScanner(c)
+				for sc.Scan() {
+					got.Add(1)
+				}
+			}()
+		}
+	}()
+	before := runtime.NumGoroutine()
+	src := newMemSource(mkFiles(t, 20))
+	c := srcClient(sock)
+	c.AckTimeout = time.Minute
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		c.RunSource(ctx, src, pacer.New(pacer.Config{Initial: 100, Max: 100, MaxInflight: 8}))
+		close(done)
+	}()
+	waitUntil(t, 5*time.Second, "inflight", func() bool { return src.count("inflight") >= 5 })
+	cancel()
+	<-done
+	if n := src.count("inflight"); n != 0 {
+		t.Fatalf("%d items left leased after cancel", n)
+	}
+	if src.count("pending") != 20 || src.dupLease != 0 {
+		t.Fatalf("pending=%d dup=%d", src.count("pending"), src.dupLease)
+	}
+	var after int
+	for i := 0; i < 50; i++ { // goroutines wind down
+		if after = runtime.NumGoroutine(); after <= before+2 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Logf("goroutines before=%d after=%d", before, after)
+	if after > before+2 {
+		t.Fatalf("goroutine leak: %d -> %d", before, after)
+	}
 }

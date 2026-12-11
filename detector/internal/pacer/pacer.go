@@ -8,6 +8,16 @@
 // EPISODE. It remembers the rate that caused busy and approaches it cautiously afterwards.
 // Zero busy is not promised under unannounced capacity drops: such a drop surfaces as one busy
 // episode, the busy jobs are retained by the caller, and the rate is cut.
+//
+// Convergence (T1): after a busy episode the hold-off before any increase doubles for every
+// further probe-induced episode (15 s, 30 s, ... cap 5 min); the ceiling hint becomes 0.8x the
+// rate that caused it and the pacer never probes above 0.9x ceiling again until a long
+// busy-free stretch (10 min) resets everything. Probing therefore decays instead of sawtoothing.
+//
+// OPERATOR KNOB (T2): DETECTOR_RATE_MAX is a hard ceiling. Setting it to the configured scanner
+// rate guarantees ZERO busy at stable capacity, because the pacer never exceeds it (the scanner
+// intake queue absorbs the token-bucket burst). With the default (400) the pacer has to learn
+// capacity from busy episodes: expect at most a few early episodes, then none.
 package pacer
 
 import (
@@ -49,7 +59,9 @@ type Pacer struct {
 	holdTill time.Time // no increase before this
 	epEnd    time.Time // busies before this belong to the current episode
 	ceiling  float64   // rate that last caused busy (0 = unknown)
-	ceilAt   time.Time
+	lastBusy time.Time
+	relaxAt  time.Time
+	streak   int       // consecutive probe-induced episodes
 	accW     time.Time // start of current accept window
 	accCur   int
 	accPrev  int
@@ -57,9 +69,12 @@ type Pacer struct {
 }
 
 const (
-	holdOff     = time.Second
-	ceilingTTL  = 60 * time.Second
-	nearCeiling = 0.8
+	holdOff     = time.Second      // coalescing window of one busy episode
+	baseHold    = 15 * time.Second // hold-off after the first probe-induced episode
+	maxHold     = 5 * time.Minute
+	resetAfter  = 10 * time.Minute // busy-free stretch that forgets the ceiling
+	ceilFactor  = 0.8              // ceiling hint = this x rate that caused busy
+	probeFactor = 0.9              // never probe above this x ceiling
 )
 
 // PacerFromEnv builds a Pacer from DETECTOR_RATE_INITIAL/MAX/MIN and DETECTOR_MAX_INFLIGHT.
@@ -158,19 +173,40 @@ func (p *Pacer) tick(now time.Time) {
 	if el > 2*time.Second {
 		el = 2 * time.Second
 	}
-	if now.Before(p.holdTill) || now.Sub(p.limited) > time.Second {
-		return // hold-off after busy, or not actually rate-limited by us
+	if p.ceiling > 0 {
+		// Long busy-free stretch: capacity may have grown. Relax the ceiling by 10% and forgive
+		// one escalation step per stretch (cautious recovery, not a fresh aggressive probe).
+		ref := p.lastBusy
+		if p.relaxAt.After(ref) {
+			ref = p.relaxAt
+		}
+		if now.Sub(ref) >= resetAfter {
+			p.relaxAt = now
+			p.ceiling *= 1.1
+			if p.ceiling > p.cfg.Max {
+				p.ceiling = p.cfg.Max
+			}
+			if p.streak > 0 {
+				p.streak--
+			}
+		}
 	}
-	step := p.rate * 0.1
+	if now.Before(p.holdTill) || now.Sub(p.limited) > time.Second {
+		return // hold-off after busy, or not actually rate-limited by us (no backlog)
+	}
+	limit, step := p.cfg.Max, p.rate*0.1
 	if step < 2 {
 		step = 2
 	}
-	if p.ceiling > 0 && now.Sub(p.ceilAt) < ceilingTTL && p.rate >= nearCeiling*p.ceiling {
-		step = 1 // probe near/above the rate that caused busy only slowly
+	if p.ceiling > 0 {
+		step = 1 // below a known ceiling the step stays small
+		if l := probeFactor * p.ceiling; l < limit {
+			limit = l
+		}
 	}
 	step *= el.Seconds()
-	if p.rate+step > p.cfg.Max {
-		step = p.cfg.Max - p.rate
+	if p.rate+step > limit {
+		step = limit - p.rate
 	}
 	if step > 0 {
 		p.rate += step
@@ -227,23 +263,38 @@ func (p *Pacer) OnBusy() {
 	defer p.mu.Unlock()
 	now := p.cfg.Now()
 	p.st.Busies++
-	p.holdTill = now.Add(holdOff)
+	prevBusy := p.lastBusy
+	p.lastBusy = now
 	if now.Before(p.epEnd) {
 		return
 	}
 	p.epEnd = now.Add(holdOff)
 	p.st.Episodes++
+	_ = prevBusy
+	// An episode while still inside the previous hold-off is the same overshoot (queue still
+	// draining); only an episode after the hold-off expired is a probe-induced one and escalates.
+	if p.streak == 0 || !now.Before(p.holdTill) {
+		p.streak++
+	}
+	hold := baseHold
+	for i := 1; i < p.streak && hold < maxHold; i++ {
+		hold *= 2
+	}
+	if hold > maxHold {
+		hold = maxHold
+	}
+	p.holdTill = now.Add(hold)
 	p.rollAcc(now)
 	// While the intake queue is full the scanner accepts exactly its processing rate, so the
-	// accepts seen over the last full second bound capacity; never remember more than current.
+	// accepts seen over the last full second bound capacity; never trust more than the current rate.
 	c := p.rate
 	if p.accPrev > 0 && float64(p.accPrev) < c {
 		c = float64(p.accPrev)
 	}
-	if c < p.cfg.Min {
-		c = p.cfg.Min
+	p.ceiling = ceilFactor * c
+	if p.ceiling < p.cfg.Min {
+		p.ceiling = p.cfg.Min
 	}
-	p.ceiling, p.ceilAt = c, now
 	p.rate *= 0.5
 	if p.rate < p.cfg.Min {
 		p.rate = p.cfg.Min
