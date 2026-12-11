@@ -7,7 +7,6 @@ import (
 	"errors"
 	"math/rand"
 	"net"
-	"os"
 	"sync"
 	"time"
 
@@ -88,21 +87,29 @@ func uncertainRetry() time.Time {
 	return time.Now().Add(50*time.Millisecond + time.Duration(rand.Int63n(int64(200*time.Millisecond))))
 }
 
-// prepareItem revalidates the file and builds the job to send plus the version actually sent.
-// keep=false means the item must be dropped.
-func prepareItem(it state.Item) (model.Job, state.Item, bool) {
-	j, err := job.Build(it.Path, it.Reason, it.ObservedAt)
-	if err != nil {
-		return j, it, false // gone, not regular, outside scope: Revalidate semantics
+// prepareItem revalidates the file and builds the wire job from ONE stat; the version of that
+// same stat goes into SentVer (Ver stays the lease identity). Only Gone/Invalid conditions
+// drop; any other error (EACCES, EMFILE, transient) is retried.
+func prepareItem(it state.Item) (j model.Job, out state.Item, v verdictKind) {
+	j, fi, err := job.BuildInfo(it.Path, it.Reason, it.ObservedAt)
+	switch {
+	case err == nil:
+	case errors.Is(err, job.ErrGone), errors.Is(err, job.ErrNotRegular), errors.Is(err, job.ErrOutside), errors.Is(err, job.ErrReason):
+		return j, it, vDrop
+	default:
+		return j, it, vRetry
 	}
-	fi, err := os.Lstat(it.Path)
-	if err != nil {
-		return j, it, false
-	}
-	j.Size, j.MTime = fi.Size(), float64(fi.ModTime().UnixNano())/1e9
-	it.Ver = job.VersionOf(fi)
-	return j, it, true
+	it.SentVer = job.VersionOf(fi)
+	return j, it, vSend
 }
+
+type verdictKind int
+
+const (
+	vSend verdictKind = iota
+	vDrop
+	vRetry
+)
 
 func (c *Client) sourceSession(ctx context.Context, src Source, p *pacer.Pacer, conn net.Conn) (healthy bool) {
 	sctx, cancel := context.WithCancel(ctx)
@@ -178,10 +185,14 @@ func (c *Client) sourceSession(ctx context.Context, src Source, p *pacer.Pacer, 
 				src.Release(it, time.Now())
 				return
 			}
-			j, it2, keep := prepareItem(it)
-			if !keep {
+			j, it2, vk := prepareItem(it)
+			if vk == vDrop {
 				c.dropped.Add(1)
 				src.Drop(it)
+				continue
+			}
+			if vk == vRetry {
+				src.Release(it, time.Now().Add(backoff(time.Second, 30*time.Second, it.Attempts+1)))
 				continue
 			}
 			select {

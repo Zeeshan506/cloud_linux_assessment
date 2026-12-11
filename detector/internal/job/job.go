@@ -81,16 +81,23 @@ func stat(path string) (os.FileInfo, error) {
 // Build creates a job for path. Only reasons created|modified|replaced are accepted by the
 // scanner, so anything else is refused here.
 func Build(path, reason string, observedAt float64) (model.Job, error) {
+	j, _, err := BuildInfo(path, reason, observedAt)
+	return j, err
+}
+
+// BuildInfo is Build that also returns the single FileInfo the job was built from, so callers
+// derive the sent version from the same stat (no second lstat race).
+func BuildInfo(path, reason string, observedAt float64) (model.Job, os.FileInfo, error) {
 	switch reason {
 	case model.ReasonCreated, model.ReasonModified, model.ReasonReplaced:
 	default:
-		return model.Job{}, fmt.Errorf("%w: %q", ErrReason, reason)
+		return model.Job{}, nil, fmt.Errorf("%w: %q", ErrReason, reason)
 	}
 	fi, err := stat(path)
 	if err != nil {
-		return model.Job{}, err
+		return model.Job{}, nil, err
 	}
-	return model.Job{Path: path, Reason: reason, Size: fi.Size(), MTime: mtimeOf(fi), ObservedAt: observedAt}, nil
+	return model.Job{Path: path, Reason: reason, Size: fi.Size(), MTime: mtimeOf(fi), ObservedAt: observedAt}, fi, nil
 }
 
 // Revalidate re-checks a queued job against the filesystem.
