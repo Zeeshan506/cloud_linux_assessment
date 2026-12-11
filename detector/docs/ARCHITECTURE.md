@@ -68,3 +68,54 @@ Backend selection log on this host: `fanotify unavailable (fanotify_mark(FILESYS
 * Startup exec-state walk costs one stat per file at start (no submissions); events during the walk may cause a few extra submissions.
 * A real kernel overflow loses events (measured: 32k of 40k); overflow is reported, never reconciled.
 * inotify needs `fs.inotify.max_user_watches` >= directories (1M at production scale) and a reader fast enough for the 16384-event kernel queue.
+
+
+---
+# Phase 2: durable, version-aware, paced, fair, self-healing intake
+
+`events (inotify|fanotify) -> pipeline -> state.Store (journal: pending/dedup/inventory) -> fair lease -> pacer -> scanner client`
+and, independent of kernel reading, `reconcile (startup | restart | overflow walks) -> state.Store`.
+
+## Durable state (internal/state)
+* **Journal + snapshot, stdlib only** (no embedded DB: modules would need network, break the offline static build, or add weight to a stressed host).
+  Append-only CRC-framed records (OBS, ACK, DEL, DROP, RECON) with group commit (fsync every `DETECTOR_SYNC_INTERVAL`, default 50 ms, never on the
+  hot path). Compaction writes a snapshot atomically (tmp + fsync + rename + dir fsync) and rotates the journal; the previous snapshot is kept as a
+  fallback. Recovery = snapshot + journal replay, tolerating a torn tail; unacknowledged in-flight leases return to pending.
+* **Crash consistency** was tested with real SIGKILLs (65 kills, 25 of them while a snapshot was being written): no synced record lost, no acknowledged job resurrected.
+* **Version model** per path: known/latest observed version, pending version, in-flight (leased) version, last acknowledged version.
+  A version is `(dev, ino, size, mtime_ns, exec)`: any rewrite, atomic replace or `chmod +x` changes it; same content at another path is independent; no content hashing.
+  An acknowledgement clears the pending version only if it IS that version (older acks never clear newer pending work); `Item.Ver` is the lease identity,
+  `Item.SentVer` what was actually put on the wire.
+* **Ordering**: every observation carries the time its `lstat` was taken; an older observation never overwrites a newer one, so a slow reconcile walk cannot
+  clobber a live event.
+* **Dedup window** `DETECTOR_DEDUP_WINDOW` (default 2 s): the first change opens a window, later changes replace the pending version without moving its eligibility,
+  and after a send the next version of that path is eligible `window` after the last send. Isolated changes are delayed at most the window (compatible with
+  the ~2 s delivery target); a hot path costs at most one job per window; nothing is discarded. 2 s was chosen because the load generator rewrites files in
+  bursts of well under 2 s while normal changes are minutes apart.
+* **Fairness**: per-account (first path element under the tree) queues ordered by eligibility, served round-robin; a 100k-job account does not delay a one-job account
+  (second lease; lease cost ~1 us).
+* **Storage failure** (ENOSPC, EIO, failed fsync/rename): sticky `Health()` error, ERROR log, counter, work stays in memory and persistence is retried; nothing is dropped
+  silently. The state directory (`DETECTOR_STATE_DIR`, default `/var/lib/cldetector` or a per-tree dir under `$TMPDIR`) is refused if it lies inside the watched tree.
+
+## Pacing (internal/pacer + scanner.RunSource)
+The scanner never announces capacity and an acknowledgement only means *intake*, so `busy` is the only capacity signal. The pacer starts conservatively
+(`DETECTOR_RATE_INITIAL`, default 20 jobs/s = scanner slow mode), probes upward slowly while a real backlog exists, halves on a busy episode, remembers the ceiling that
+caused it, waits exponentially longer before the next probe, and never exceeds `DETECTOR_RATE_MAX`. **Setting `DETECTOR_RATE_MAX` to the scanner's configured rate gives zero busy
+at stable capacity** (asserted by a test; it never probes above it). Without it, a few probing busy episodes with decaying frequency are expected. An unannounced capacity drop can still
+produce busy: the job is retained, the rate drops, and it is retried - zero busy cannot be promised under arbitrary unannounced changes. Connection loss releases every in-flight job and
+reconnects with capped exponential backoff and rate-limited logging.
+
+## Reconciliation (internal/reconcile)
+One walker goroutine, independent of kernel event reading, never two walks at once (triggers while running coalesce into exactly one more walk). First launch with no persisted inventory
+submits every existing relevant file; later launches submit only new/changed paths (compared by version) and forget deleted ones; a kernel queue overflow triggers a walk (a second overflow during a
+walk re-arms it). A walk that is cut short or hits unreadable directories does not mark the baseline complete. The same walk seeds the +x inventory. Recovery returns the *latest* observable version, not every intermediate one.
+
+## Configuration (environment)
+`SEED_TREE`, `SCANNER_SOCKET` (required) | `DETECTOR_STATE_DIR`, `DETECTOR_DEDUP_WINDOW`, `DETECTOR_SYNC_INTERVAL`, `DETECTOR_JOURNAL_MAX` | `DETECTOR_RATE_INITIAL`, `DETECTOR_RATE_MAX`, `DETECTOR_RATE_MIN`, `DETECTOR_MAX_INFLIGHT` |
+`DETECTOR_RECONCILE_PACE`, `DETECTOR_RECONCILE_PACE_EVERY` | `DETECTOR_BACKEND`, `DETECTOR_FANOTIFY_UNLIMITED` | `DETECTOR_JOBLOG` (test outcome log).
+
+## Central trade-off and strongest objection
+We retain every recoverable genuine change on local disk and pace the scanner conservatively, instead of bounding total storage. Cost: scan latency rises under sustained infection, and a finite disk can
+fill (reported loudly, never silent). **Strongest objection:** the persistent backlog, the journal fsyncs and the reconciliation walks consume I/O and CPU on a host that is already under attack, and the in-memory index
+(measured ~450 B per tracked path, i.e. ~450 MB per million relevant files) is not bounded. Mitigations: group commit, paced and coalesced walks, per-path dedup, storage health alerts. Remaining limitations: compaction briefly blocks
+(measured ~0.8 s stall at 1M paths), a disk-sorted inventory would be the next step, an overflow/offline gap recovers only the latest versions, host reboot recovery and verdict tracking are out of scope.
