@@ -88,7 +88,6 @@ func main() {
 	go func() { errc <- be.Run(ctx, root, evc) }()
 	go p.Run(ctx, evc)
 	go rc.Run(ctx)
-	rc.Trigger("startup") // first launch: baseline of every relevant file; later: reconcile vs inventory
 	go func() {
 		t := time.NewTicker(30 * time.Second)
 		defer t.Stop()
