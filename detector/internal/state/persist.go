@@ -130,6 +130,10 @@ func (s *JournalStore) applyRecord(p []byte) {
 		obs := d.f()
 		stat := d.i()
 		el := d.i()
+		prio := 0
+		if len(d.b) > 0 {
+			prio = int(d.u())
+		}
 		if d.err != nil {
 			return
 		}
@@ -137,6 +141,7 @@ func (s *JournalStore) applyRecord(p []byte) {
 		if e == nil {
 			e = s.newEntry(path)
 		}
+		e.prio = prio
 		e.known = v
 		if stat > e.knownStat {
 			e.knownStat = stat
@@ -198,6 +203,9 @@ func (s *JournalStore) applyRecord(p []byte) {
 			e.pReason = d.s()
 			e.pObs = d.f()
 			e.eligible = time.Unix(0, d.i())
+			if len(d.b) > 0 {
+				e.prio = int(d.u())
+			}
 			s.seq++
 			e.seq = s.seq
 			s.sched.add(e)
@@ -242,12 +250,14 @@ func (s *JournalStore) encodeSnapshot(gen uint64) []byte {
 			w.s(e.pReason)
 			w.f(e.pObs)
 			w.i(e.eligible.UnixNano())
+			w.u(uint64(e.prio))
 		case e.inflight:
 			w.bl(true)
 			w.ver(e.ifVer)
 			w.s(e.ifReason)
 			w.f(e.ifObs)
 			w.i(e.lastSent.UnixNano())
+			w.u(uint64(e.prio))
 		default:
 			w.bl(false)
 		}
@@ -499,6 +509,8 @@ func DefaultDir(root string) string {
 	return filepath.Join(tmp, "cldetector-"+sub)
 }
 
+// State dirs written by the previous build (no root file) are adopted on first open: the file is
+// created for the root given then. An empty root file (crash artifact) is treated as missing.
 // checkRootFile binds a state dir to one watched tree: the resolved root is persisted in
 // <dir>/root on first use and a later Open for a different root is refused.
 func checkRootFile(dir, root string) error {
@@ -511,19 +523,39 @@ func checkRootFile(dir, root string) error {
 	}
 	p := filepath.Join(dir, "root")
 	if b, err := os.ReadFile(p); err == nil {
-		if got := strings.TrimSpace(string(b)); got != rp {
-			return fmt.Errorf("state dir %s was written for root %q, not %q: refusing to share state across trees (use a different DETECTOR_STATE_DIR)", dir, got, rp)
+		got := strings.TrimSpace(string(b))
+		if got == rp {
+			return nil
 		}
-		return nil
+		if got != "" {
+			return fmt.Errorf("state dir %s was written for root %q, not %q: refusing to share state across trees (use a different DETECTOR_STATE_DIR, or if %q is really the same tree delete %s)", dir, got, rp, rp, p)
+		}
+		// empty/whitespace-only: a crash between create and data write; treat as missing.
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("state dir root file: %w", err)
 	}
 	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, []byte(rp+"\n"), 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("state dir root file: %w", err)
+	}
+	if _, err := f.WriteString(rp + "\n"); err != nil {
+		f.Close()
+		return fmt.Errorf("state dir root file: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return fmt.Errorf("state dir root file: %w", err)
+	}
+	if err := f.Close(); err != nil {
 		return fmt.Errorf("state dir root file: %w", err)
 	}
 	if err := os.Rename(tmp, p); err != nil {
 		return fmt.Errorf("state dir root file: %w", err)
+	}
+	if d, err := os.Open(dir); err == nil {
+		d.Sync()
+		d.Close()
 	}
 	return nil
 }

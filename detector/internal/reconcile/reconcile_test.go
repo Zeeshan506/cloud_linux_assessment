@@ -350,3 +350,20 @@ func TestPaceFromEnvAndResolveRoot(t *testing.T) {
 		t.Fatal(got, want, err)
 	}
 }
+
+func TestWalkObservesWithBulkPriority(t *testing.T) {
+	root, pub := tree(t)
+	put(t, filepath.Join(pub, "a.php"), "1", 0o644)
+	put(t, filepath.Join(pub, "b.js"), "1", 0o644)
+	st := newFake()
+	newR(root, st, t).walk(context.Background(), "t")
+	ch := st.take()
+	if len(ch) != 2 {
+		t.Fatalf("changes %v", ch)
+	}
+	for _, c := range ch {
+		if c.Priority != 1 {
+			t.Fatalf("reconcile Observe must use Priority 1: %+v", c)
+		}
+	}
+}

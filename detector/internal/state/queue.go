@@ -31,8 +31,34 @@ type entry struct {
 	ifVer    model.Version
 	ifReason string
 	ifObs    float64
+	prio     int // 0 live, 1 bulk/reconcile (scheduling class)
 	inHeap   bool
+	inReady  bool // in account.ready (eligible) rather than account.h (waiting)
 	hidx     int
+}
+
+// readyHeap orders an account's already-eligible entries by (prio, eligible, seq).
+type readyHeap []*entry
+
+func (h readyHeap) Len() int { return len(h) }
+func (h readyHeap) Less(i, j int) bool {
+	if h[i].prio != h[j].prio {
+		return h[i].prio < h[j].prio
+	}
+	if !h[i].eligible.Equal(h[j].eligible) {
+		return h[i].eligible.Before(h[j].eligible)
+	}
+	return h[i].seq < h[j].seq
+}
+func (h readyHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i]; h[i].hidx = i; h[j].hidx = j }
+func (h *readyHeap) Push(x any)   { e := x.(*entry); e.hidx = len(*h); *h = append(*h, e) }
+func (h *readyHeap) Pop() any {
+	o := *h
+	n := len(o)
+	e := o[n-1]
+	o[n-1] = nil
+	*h = o[:n-1]
+	return e
 }
 
 // entryHeap orders an account's leaseable entries by eligibility.
@@ -64,11 +90,22 @@ const (
 
 type account struct {
 	name  string
-	n     int // entries tracked
-	h     entryHeap
+	n     int       // entries tracked
+	h     entryHeap // waiting entries by eligibility
+	ready readyHeap // entries with eligible <= some past now, by priority class
 	state int
 	key   time.Time // key while state==accHeap
 	gidx  int
+}
+
+// promote moves every entry eligible at now from the waiting heap to the ready heap (amortised
+// O(log n) per entry over its lifetime; Lease never scans).
+func (a *account) promote(now time.Time) {
+	for len(a.h) > 0 && !a.h[0].eligible.After(now) {
+		e := heap.Pop(&a.h).(*entry)
+		e.inReady = true
+		heap.Push(&a.ready, e)
+	}
 }
 
 // accountHeap orders accounts by earliest eligible head.
@@ -115,14 +152,18 @@ func (s *scheduler) reindex(a *account) {
 	if a.state == accRing {
 		return // validated lazily on pop
 	}
-	if len(a.h) == 0 {
+	if len(a.h) == 0 && len(a.ready) == 0 {
 		if a.state == accHeap {
 			heap.Remove(&s.wait, a.gidx)
 			a.state = accNone
 		}
 		return
 	}
-	a.key = a.h[0].eligible
+	if len(a.ready) > 0 {
+		a.key = time.Time{} // already eligible
+	} else {
+		a.key = a.h[0].eligible
+	}
 	if a.state == accHeap {
 		heap.Fix(&s.wait, a.gidx)
 	} else {
@@ -142,13 +183,22 @@ func (s *scheduler) remove(e *entry) {
 		return
 	}
 	e.inHeap = false
-	heap.Remove(&e.acct.h, e.hidx)
+	if e.inReady {
+		e.inReady = false
+		heap.Remove(&e.acct.ready, e.hidx)
+	} else {
+		heap.Remove(&e.acct.h, e.hidx)
+	}
 	s.reindex(e.acct)
 }
 
 func (s *scheduler) fix(e *entry) {
 	if e.inHeap {
-		heap.Fix(&e.acct.h, e.hidx)
+		if e.inReady {
+			heap.Fix(&e.acct.ready, e.hidx)
+		} else {
+			heap.Fix(&e.acct.h, e.hidx)
+		}
 		s.reindex(e.acct)
 	}
 }
@@ -165,16 +215,15 @@ func (s *scheduler) next(now time.Time) (*entry, time.Time) {
 			break
 		}
 		a.state = accNone
-		if len(a.h) == 0 {
-			continue
-		}
-		if a.h[0].eligible.After(now) {
+		a.promote(now)
+		if len(a.ready) == 0 {
 			s.reindex(a)
 			continue
 		}
-		e := heap.Pop(&a.h).(*entry)
-		e.inHeap = false
-		if len(a.h) > 0 && !a.h[0].eligible.After(now) {
+		e := heap.Pop(&a.ready).(*entry)
+		e.inHeap, e.inReady = false, false
+		a.promote(now)
+		if len(a.ready) > 0 {
 			s.ringPush(a)
 		} else {
 			s.reindex(a)

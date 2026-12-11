@@ -158,7 +158,7 @@ func (r *Reconciler) walk(ctx context.Context, why string) {
 				reason = model.ReasonReplaced
 			}
 		}
-		r.Store.Observe(state.Change{Path: path, Ver: v, Reason: reason, ObservedAt: job.Now(), StatAt: statAt})
+		r.Store.Observe(state.Change{Path: path, Ver: v, Reason: reason, ObservedAt: job.Now(), StatAt: statAt, Priority: 1})
 		obs++
 		return nil
 	})

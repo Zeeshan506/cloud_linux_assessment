@@ -291,6 +291,7 @@ func (s *JournalStore) emitObs(e *entry) {
 	w.f(e.pObs)
 	w.i(e.knownStat)
 	w.i(e.eligible.UnixNano())
+	w.u(uint64(e.prio)) // trailing, optional on replay (absent = 0)
 	s.emit(w.b)
 }
 
@@ -336,6 +337,11 @@ func (s *JournalStore) Observe(c Change) {
 			if c.StatAt > e.knownStat {
 				e.knownStat = c.StatAt
 			}
+			if e.pend && c.Priority < e.prio {
+				e.prio = c.Priority // live sighting of an already-pending bulk item
+				s.emitObs(e)
+				s.schedule(e)
+			}
 			return
 		}
 	} else {
@@ -349,9 +355,13 @@ func (s *JournalStore) Observe(c Change) {
 		if c.ObservedAt < e.pObs {
 			e.pObs = c.ObservedAt
 		}
+		if c.Priority < e.prio {
+			e.prio = c.Priority
+		}
 	} else {
 		s.setPend(e, true)
 		e.pVer, e.pReason, e.pObs, e.attempts = c.Ver, c.Reason, c.ObservedAt, 0
+		e.prio = c.Priority
 		w := s.o.DedupWindow
 		if !e.lastSent.IsZero() && now.Before(e.lastSent.Add(w)) {
 			e.eligible = e.lastSent.Add(w)

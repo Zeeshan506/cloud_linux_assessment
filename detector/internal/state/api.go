@@ -39,6 +39,10 @@ type Change struct {
 	Reason     string  // created|modified|replaced
 	ObservedAt float64 // unix seconds (job.observed_at)
 	StatAt     int64   // unix ns when the lstat producing Ver was taken (ordering key)
+	// Priority is the scheduling class: 0 = live event (default), 1 = bulk/reconcile. Within an
+	// account, eligible items lease by lower Priority first, then earliest eligibility. A Priority 0
+	// Observe upgrades a path pending at 1; a Priority 1 Observe never downgrades a pending 0.
+	Priority int
 }
 
 // Item is a unit of scanner work leased from the store.
