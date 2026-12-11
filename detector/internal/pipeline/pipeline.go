@@ -44,6 +44,7 @@ type Pipeline struct {
 	// always treated as a possible gain: the inventory walk may already have recorded the file
 	// (stat'd after the chmod, before the event was processed), and a miss is worse than a duplicate.
 	seeding atomic.Bool
+	touched map[string]struct{} // paths seen in live events while seeding (guarded by mu)
 
 	Overflows, Events, Submitted, Dropped atomic.Int64
 }
@@ -55,7 +56,7 @@ func New(root string, st state.Store, logf func(string, ...any)) *Pipeline {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	return &Pipeline{Root: root, St: st, Logf: logf, exec: map[string]struct{}{}, pending: map[string]pend{}}
+	return &Pipeline{Root: root, St: st, Logf: logf, exec: map[string]struct{}{}, pending: map[string]pend{}, touched: map[string]struct{}{}}
 }
 
 func isExecMode(fi os.FileInfo) bool { return fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0 }
@@ -64,12 +65,21 @@ func isExecMode(fi os.FileInfo) bool { return fi.Mode().IsRegular() && fi.Mode()
 // "before" state to tell a newly gained +x from utime/atime ATTRIB). Called by the reconcile walk.
 func (p *Pipeline) SeedExec(path string) {
 	p.mu.Lock()
+	if _, t := p.touched[path]; t && p.seeding.Load() {
+		p.mu.Unlock()
+		return // a live event is newer than the walk's possibly stale lstat
+	}
 	p.exec[path] = struct{}{}
 	p.mu.Unlock()
 }
 
 // EndSeeding is called when the seeding walk finished (complete or not).
-func (p *Pipeline) EndSeeding() { p.seeding.Store(false) }
+func (p *Pipeline) EndSeeding() {
+	p.seeding.Store(false)
+	p.mu.Lock()
+	p.touched = map[string]struct{}{}
+	p.mu.Unlock()
+}
 
 // Run consumes events until ctx is done or in is closed.
 func (p *Pipeline) Run(ctx context.Context, in <-chan model.Event) {
@@ -102,6 +112,11 @@ func (p *Pipeline) handle(ev model.Event) {
 	}
 	if ev.Kind.Has(model.KindDir) {
 		return // directory events carry no scan target; backends emit walk results as file events
+	}
+	if p.seeding.Load() {
+		p.mu.Lock()
+		p.touched[ev.Path] = struct{}{}
+		p.mu.Unlock()
 	}
 	fi, err := os.Lstat(ev.Path)
 	if err != nil || !fi.Mode().IsRegular() { // gone, symlink or special: nothing to scan (AC-15/AC-10)
@@ -189,11 +204,11 @@ func (p *Pipeline) flushDue() {
 }
 
 func (p *Pipeline) submit(path, reason string, observed float64) {
+	statAt := time.Now().UnixNano() // stamped BEFORE the lstat: orders this against reconcile walks
 	fi, err := os.Lstat(path)
-	statAt := time.Now().UnixNano() // stamped right after the lstat: orders this against reconcile walks
 	if err != nil || !fi.Mode().IsRegular() {
-		p.Dropped.Add(1) // vanished between event and stat (AC-15)
-		if err != nil && filter.DocRootOf(path) != "" {
+		p.Dropped.Add(1) // vanished between event and stat (AC-15), or now a symlink/special
+		if filter.DocRootOf(path) != "" {
 			p.St.Deleted(path)
 		}
 		return

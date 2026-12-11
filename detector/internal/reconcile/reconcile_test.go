@@ -256,3 +256,84 @@ func mustStat(t *testing.T, p string) os.FileInfo {
 	}
 	return fi
 }
+
+func TestStatAtTakenBeforeLstat(t *testing.T) {
+	// Walk lstat's v1; before it can stamp/observe, a live event observes v2 (stamped later than
+	// the walk's pre-lstat stamp). The walk's older result must lose. The old order (stamp after
+	// lstat) would stamp after the hook and overwrite v2.
+	root, pub := tree(t)
+	f := filepath.Join(pub, "a.php")
+	put(t, f, "1", 0o644)
+	st := newFake()
+	r := newR(root, st, t)
+	r.afterLstat = func(p string) {
+		time.Sleep(time.Millisecond)
+		put(t, f, "version-two", 0o644)
+		fi, _ := os.Lstat(f)
+		st.Observe(state.Change{Path: f, Ver: job.VersionOf(fi), Reason: "modified", StatAt: time.Now().UnixNano()})
+		time.Sleep(time.Millisecond)
+	}
+	r.walk(context.Background(), "t")
+	if v, _ := st.Known(f); v.Size != int64(len("version-two")) {
+		t.Fatalf("walk overwrote newer live version: %+v", v)
+	}
+}
+
+func TestUnreadableDirOrMissingRootIsIncomplete(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores chmod 000")
+	}
+	root, pub := tree(t)
+	put(t, filepath.Join(pub, "a.php"), "1", 0o644)
+	bad := filepath.Join(pub, "locked")
+	if err := os.Mkdir(bad, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	put(t, filepath.Join(bad, "b.php"), "1", 0o644)
+	os.Chmod(bad, 0)
+	defer os.Chmod(bad, 0o755)
+	st := newFake()
+	r := newR(root, st, t)
+	r.walk(context.Background(), "t")
+	if st.marked != 0 || r.Incomplete.Load() != 1 {
+		t.Fatalf("marked=%d incomplete=%d", st.marked, r.Incomplete.Load())
+	}
+	st2 := newFake()
+	r2 := newR(filepath.Join(root, "nope"), st2, t)
+	r2.walk(context.Background(), "t")
+	if st2.marked != 0 || r2.Incomplete.Load() != 1 {
+		t.Fatal("missing root must be incomplete")
+	}
+}
+
+func TestSymlinkReplacementForgetsKnownPath(t *testing.T) {
+	root, pub := tree(t)
+	f := filepath.Join(pub, "a.php")
+	put(t, f, "1", 0o644)
+	st := newFake()
+	newR(root, st, t).walk(context.Background(), "t")
+	os.Remove(f)
+	if err := os.Symlink("/etc/hostname", f); err != nil {
+		t.Fatal(err)
+	}
+	newR(root, st, t).walk(context.Background(), "t")
+	if _, ok := st.Known(f); ok {
+		t.Fatal("symlink replacement kept stale inventory")
+	}
+}
+
+func TestPaceFromEnvAndResolveRoot(t *testing.T) {
+	t.Setenv("DETECTOR_RECONCILE_PACE", "3ms")
+	t.Setenv("DETECTOR_RECONCILE_PACE_EVERY", "7")
+	if p, e := PaceFromEnv(); p != 3*time.Millisecond || e != 7 {
+		t.Fatal(p, e)
+	}
+	real := t.TempDir()
+	link := filepath.Join(t.TempDir(), "l")
+	os.Symlink(real, link)
+	got, err := ResolveRoot(link)
+	want, _ := filepath.EvalSymlinks(real)
+	if err != nil || got != want {
+		t.Fatal(got, want, err)
+	}
+}

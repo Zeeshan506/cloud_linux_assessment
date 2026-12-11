@@ -173,3 +173,34 @@ func TestSubmitStampsStatAtAndVersion(t *testing.T) {
 		t.Fatalf("got %+v", cs)
 	}
 }
+
+func TestSeedExecSkipsPathsTouchedByLiveEventsWhileSeeding(t *testing.T) {
+	root, p, q := setup(t)
+	f := filepath.Join(root, "u1", "public_html", "run.php")
+	write(t, f, 0o755)
+	p.BeginSeeding()
+	_ = os.Chmod(f, 0o644)
+	p.handle(model.Event{Kind: model.KindAttrib, Path: f}) // live chmod -x
+	p.SeedExec(f)                                          // walk's stale lstat said +x
+	p.EndSeeding()
+	drain(q)
+	_ = os.Chmod(f, 0o755)
+	p.handle(model.Event{Kind: model.KindAttrib, Path: f})
+	if len(drain(q)) != 1 {
+		t.Fatal("stale seed re-marked file exec, so later +x gain was missed")
+	}
+}
+
+func TestSubmitSymlinkReplacementDeletes(t *testing.T) {
+	root, p, q := setup(t)
+	f := filepath.Join(root, "u1", "public_html", "s.php")
+	write(t, f, 0o644)
+	p.handle(model.Event{Kind: model.KindCloseWrite, Path: f})
+	drain(q)
+	os.Remove(f)
+	os.Symlink("/etc/hostname", f)
+	p.submit(f, model.ReasonModified, 1)
+	if len(q.DeletedP) == 0 {
+		t.Fatal("symlink replacement must Delete")
+	}
+}
