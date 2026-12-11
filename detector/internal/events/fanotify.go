@@ -81,6 +81,9 @@ func NewFanotify(root string) (*Fanotify, error) {
 	return &Fanotify{fd: int(fd), mountFd: mfd}, nil
 }
 
+// Close releases the descriptors of a backend that was created but never run.
+func (f *Fanotify) Close() { f.close() }
+
 func (f *Fanotify) close() {
 	syscall.Close(f.fd)
 	syscall.Close(f.mountFd)
@@ -122,13 +125,15 @@ func (f *Fanotify) Run(ctx context.Context, root string, out chan<- model.Event)
 	if p, err := filepath.EvalSymlinks(root); err == nil { // handle paths are canonical
 		canon = p
 	}
-	buf := newBuffer()
-	go buf.forward(ctx, out)
 	pl, err := newPoller(f.fd)
 	if err != nil {
 		return err
 	}
 	defer pl.close()
+	buf := newBuffer()
+	go buf.forward(ctx, out)
+	wk := &walkers{ctx: ctx}
+	defer wk.wait()
 
 	// toRoot maps a canonical path to the caller's root spelling, or "" if outside root.
 	toRoot := func(p string) string {
@@ -150,12 +155,12 @@ func (f *Fanotify) Run(ctx context.Context, root string, out chan<- model.Event)
 			if err != nil || n <= 0 {
 				break
 			}
-			f.parse(rb[:n], toRoot, buf)
+			f.parse(rb[:n], toRoot, buf, wk)
 		}
 	}
 }
 
-func (f *Fanotify) parse(b []byte, toRoot func(string) string, buf *buffer) {
+func (f *Fanotify) parse(b []byte, toRoot func(string) string, buf *buffer, wk *walkers) {
 	now := nowF()
 	le := binary.LittleEndian
 	for off := 0; off+24 <= len(b); {
@@ -205,27 +210,31 @@ func (f *Fanotify) parse(b []byte, toRoot func(string) string, buf *buffer) {
 			continue
 		}
 		isDir := mask&fanOnDir != 0
-		switch {
-		case isDir && mask&(fanCreate|fanMovedTo) != 0:
+		if isDir && mask&(fanCreate|fanMovedTo) != 0 {
 			k := model.KindCreate | model.KindDir
 			if mask&fanMovedTo != 0 {
 				k = model.KindMovedTo | model.KindDir
 			}
 			buf.push(model.Event{Kind: k, Path: p, At: now})
-			walkAsync(func() {
-				walkTree(p, nil, func(fp string) {
+			wk.async(func() {
+				walkTree(wk.ctx, p, nil, func(fp string) {
 					buf.push(model.Event{Kind: model.KindMovedTo, Path: fp, At: nowF()})
 				})
 			})
-		case isDir:
-		case mask&fanCloseWrite != 0:
-			buf.push(model.Event{Kind: model.KindCloseWrite, Path: p, At: now})
-		case mask&fanMovedTo != 0:
-			buf.push(model.Event{Kind: model.KindMovedTo, Path: p, At: now})
-		case mask&fanCreate != 0:
-			buf.push(model.Event{Kind: model.KindCreate, Path: p, At: now})
-		case mask&fanAttrib != 0:
-			buf.push(model.Event{Kind: model.KindAttrib, Path: p, At: now})
+			continue
+		}
+		if isDir {
+			continue
+		}
+		// fanotify merges events per name: one mask may carry several bits; emit one event per bit.
+		for _, m := range [...]struct {
+			bit  uint64
+			kind model.Kind
+		}{{fanCreate, model.KindCreate}, {fanCloseWrite, model.KindCloseWrite},
+			{fanMovedTo, model.KindMovedTo}, {fanAttrib, model.KindAttrib}} {
+			if mask&m.bit != 0 {
+				buf.push(model.Event{Kind: m.kind, Path: p, At: now})
+			}
 		}
 	}
 }

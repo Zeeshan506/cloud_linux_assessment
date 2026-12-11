@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -22,9 +23,13 @@ type Inotify struct {
 
 func (*Inotify) Name() string { return "inotify" }
 
+// pendingMove is a directory subtree detached by IN_MOVED_FROM: its watches (by wd, with
+// path relative to the moved dir) are kept so a matching MOVED_TO can re-attach them, or
+// they are removed individually on expiry. Detaching immediately stops emission for them.
 type pendingMove struct {
 	path string
 	at   time.Time
+	wds  map[int32]string
 }
 
 type inState struct {
@@ -32,12 +37,20 @@ type inState struct {
 	buf  *buffer
 	mu   sync.Mutex
 	wd2p map[int32]string
+	root string // path as given by the caller (events are reported under it)
+	real string // root with symlinks resolved (what is actually watched)
+	wk   *walkers
+	full atomic.Bool // ENOSPC reported once
 }
 
 func (s *inState) addWatch(path string) {
-	wd, err := syscall.InotifyAddWatch(s.fd, path, inMask|syscall.IN_ONLYDIR|syscall.IN_DONT_FOLLOW)
+	target := path
+	if path == s.root {
+		target = s.real // a symlinked root must be watched via its resolved path
+	}
+	wd, err := syscall.InotifyAddWatch(s.fd, target, inMask|syscall.IN_ONLYDIR|syscall.IN_DONT_FOLLOW)
 	if err != nil {
-		if err == syscall.ENOSPC { // watch limit: coverage incomplete, tell the consumer
+		if err == syscall.ENOSPC && s.full.CompareAndSwap(false, true) { // watch limit: coverage incomplete, tell the consumer once
 			s.buf.push(model.Event{Kind: model.KindOverflow, At: nowF()})
 		}
 		return
@@ -47,29 +60,33 @@ func (s *inState) addWatch(path string) {
 	s.mu.Unlock()
 }
 
-// rewrite renames the watch paths of old and its subtree to new.
-func (s *inState) rewrite(old, new string) {
+// detach removes old and its subtree from the wd->path map (so nothing is emitted for it)
+// and returns the detached watches keyed by wd with paths relative to old.
+func (s *inState) detach(old string) map[int32]string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	m := map[int32]string{}
 	for wd, p := range s.wd2p {
 		if p == old || strings.HasPrefix(p, old+"/") {
-			s.wd2p[wd] = new + p[len(old):]
-		}
-	}
-}
-
-// drop removes watches of old and its subtree (directory moved out of root).
-func (s *inState) drop(old string) {
-	s.mu.Lock()
-	var wds []int32
-	for wd, p := range s.wd2p {
-		if p == old || strings.HasPrefix(p, old+"/") {
-			wds = append(wds, wd)
+			m[wd] = p[len(old):]
 			delete(s.wd2p, wd)
 		}
 	}
+	return m
+}
+
+func (s *inState) attach(newp string, m map[int32]string) {
+	s.mu.Lock()
+	for wd, rel := range m {
+		s.wd2p[wd] = newp + rel
+	}
 	s.mu.Unlock()
-	for _, wd := range wds {
+}
+
+// release removes exactly the given kernel watches (identity-safe: fresh watches on a
+// recreated path have different wds and are untouched).
+func (s *inState) release(m map[int32]string) {
+	for wd := range m {
 		syscall.InotifyRmWatch(s.fd, uint32(wd))
 	}
 }
@@ -77,7 +94,7 @@ func (s *inState) drop(old string) {
 // scanDir installs watches under dir and, when emit is set, reports every regular file as MovedTo.
 func (s *inState) scanDir(dir string, emit bool) {
 	s.addWatch(dir) // watch first, then list: closes the mkdir-then-write race
-	walkTree(dir, s.addWatch, func(p string) {
+	walkTree(s.wk.ctx, dir, s.addWatch, func(p string) {
 		if emit {
 			s.buf.push(model.Event{Kind: model.KindMovedTo, Path: p, At: nowF()})
 		}
@@ -91,13 +108,21 @@ func (b *Inotify) Run(ctx context.Context, root string, out chan<- model.Event) 
 		return err
 	}
 	defer syscall.Close(fd)
-	s := &inState{fd: fd, buf: newBuffer(), wd2p: map[int32]string{}}
-	s.scanDir(root, false)
+	// Events are reported under the root as given; if root is a symlink the resolved path is
+	// what gets watched.
+	real, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return err
+	}
+	s := &inState{fd: fd, buf: newBuffer(), wd2p: map[int32]string{}, root: root, real: real,
+		wk: &walkers{ctx: ctx}}
+	defer s.wk.wait() // runs before Close(fd): no walker touches a closed fd
 	pl, err := newPoller(fd)
 	if err != nil {
 		return err
 	}
 	defer pl.close()
+	s.scanDir(root, false)
 	go s.buf.forward(ctx, out)
 
 	if b.gate != nil {
@@ -112,7 +137,7 @@ func (b *Inotify) Run(ctx context.Context, root string, out chan<- model.Event) 
 		for c, p := range pending {
 			if force || time.Since(p.at) > 500*time.Millisecond {
 				delete(pending, c)
-				s.drop(p.path)
+				s.release(p.wds)
 			}
 		}
 	}
@@ -152,7 +177,7 @@ func (s *inState) parse(b []byte, root string, pending map[uint32]pendingMove) {
 		if mask&syscall.IN_Q_OVERFLOW != 0 {
 			s.buf.push(model.Event{Kind: model.KindOverflow, At: now})
 			// Directories created while events were lost have no watch: repair (no emit).
-			walkAsync(func() { s.scanDir(root, false) })
+			s.wk.async(func() { s.scanDir(root, false) })
 			continue
 		}
 		if mask&syscall.IN_IGNORED != 0 {
@@ -175,7 +200,7 @@ func (s *inState) parse(b []byte, root string, pending map[uint32]pendingMove) {
 		switch {
 		case mask&syscall.IN_MOVED_FROM != 0:
 			if isDir {
-				pending[cookie] = pendingMove{p, time.Now()}
+				pending[cookie] = pendingMove{p, time.Now(), s.detach(p)}
 			}
 		case mask&(syscall.IN_CREATE|syscall.IN_MOVED_TO) != 0 && isDir:
 			k := model.KindCreate | model.KindDir
@@ -183,12 +208,12 @@ func (s *inState) parse(b []byte, root string, pending map[uint32]pendingMove) {
 				k = model.KindMovedTo | model.KindDir
 				if old, ok := pending[cookie]; ok {
 					delete(pending, cookie)
-					s.rewrite(old.path, p)
+					s.attach(p, old.wds)
 				}
 			}
 			s.buf.push(model.Event{Kind: k, Path: p, At: now})
 			s.addWatch(p) // synchronous: watch before anything else is read
-			walkAsync(func() { s.scanDir(p, true) })
+			s.wk.async(func() { s.scanDir(p, true) })
 		case isDir:
 			// attribute changes on directories are not interesting
 		case mask&syscall.IN_CLOSE_WRITE != 0:

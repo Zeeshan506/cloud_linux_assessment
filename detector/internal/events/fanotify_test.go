@@ -102,3 +102,28 @@ func TestSelectFallbackLogs(t *testing.T) {
 		t.Fatal("expected error")
 	}
 }
+
+// QA fix 1: merged masks (CLOSE_WRITE|ATTRIB|CREATE for one name) yield one event per bit.
+func TestFanotifyMergedMaskKeepsAttrib(t *testing.T) {
+	root, f := fanRoot(t)
+	mkdirs(t, root+"/m")
+	c, _ := startBackend(t, f, root, nil)
+	const n = 300
+	for i := 0; i < n; i++ {
+		p := fmt.Sprintf("%s/m/f%d.php", root, i)
+		write(t, p, "x")
+		os.Chmod(p, 0o755)
+	}
+	waitFor(t, "attrib and closewrite for all", func() bool {
+		a, w := map[string]bool{}, map[string]bool{}
+		for _, e := range c.snapshot() {
+			if e.Kind.Has(model.KindAttrib) {
+				a[e.Path] = true
+			}
+			if e.Kind.Has(model.KindCloseWrite) {
+				w[e.Path] = true
+			}
+		}
+		return len(a) >= n && len(w) >= n
+	})
+}
