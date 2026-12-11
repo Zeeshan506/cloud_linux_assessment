@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="320" viewBox="0 0 760 320" font-family="Helvetica,Arial,sans-serif" font-size="12">
+<rect width="760" height="320" fill="white"/>
+<text x="16" y="24" font-size="16" font-weight="bold" fill="#222">Capacity: accounts per detector instance (2 GB budget)</text>
+<text x="16" y="44" fill="#555">assumptions: 2,250 files/account, 35% relevant, 500 dirs/account; see specs/phase3</text>
+<rect x="16" y="52" width="12" height="12" fill="#1f4e9c"/><text x="34" y="62" fill="#222">accounts</text>
+<text x="242" y="98.0" text-anchor="end" fill="#222">memory, measured RSS factor 2.0</text>
+<rect x="250" y="84" width="330.27692307692314" height="17" fill="#1f4e9c"/><text x="585.2769230769231" y="97" fill="#222">1,789</text>
+<text x="242" y="138.0" text-anchor="end" fill="#222">memory, optimistic factor 1.7 (unverified)</text>
+<rect x="250" y="124" width="388.4307692307692" height="17" fill="#1f4e9c"/><text x="643.4307692307692" y="137" fill="#222">2,104</text>
+<text x="242" y="178.0" text-anchor="end" fill="#222">inotify, default 524,288 watches</text>
+<rect x="250" y="164" width="193.6615384615385" height="17" fill="#1f4e9c"/><text x="448.6615384615385" y="177" fill="#222">1,049</text>
+<text x="242" y="218.0" text-anchor="end" fill="#222">inotify, 1,048,576 watches (watch limit)</text>
+<rect x="250" y="204" width="387.13846153846157" height="17" fill="#1f4e9c"/><text x="642.1384615384616" y="217" fill="#222">2,097</text>
+<text x="242" y="258.0" text-anchor="end" fill="#222">inotify, 1,048,576 watches (memory-bound)</text>
+<rect x="250" y="244" width="289.8461538461538" height="17" fill="#1f4e9c"/><text x="544.8461538461538" y="257" fill="#222">1,570</text>
+<line x1="250" y1="74" x2="250" y2="278" stroke="#888"/>
+<line x1="619.2307692307693" y1="70" x2="619.2307692307693" y2="280" stroke="#1f4e9c" stroke-dasharray="5,4"/><text x="615.2307692307693" y="298" text-anchor="end" fill="#1f4e9c">original target: 2,000 accounts</text>
+</svg>

@@ -1,3 +1,5 @@
+> **Superseded working draft — NOT the submitted rationale.** The submitted Phase 3 rationale is [`/RATIONALE_PHASE3.md`](../../RATIONALE_PHASE3.md). Kept for the audit trail of how the analysis evolved.
+
 <!-- DRAFT in the human's voice for submission. Please confirm which statements describe decisions YOU personally made; the transcript only shows that the analysis was AI-assisted and reviewed. -->
 **Capacity estimate for one detector instance on one host**
 

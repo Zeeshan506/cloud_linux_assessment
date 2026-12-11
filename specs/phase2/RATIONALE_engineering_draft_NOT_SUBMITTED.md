@@ -1,3 +1,5 @@
+> **Working draft written during the assessment — NOT the submitted rationale.** The submitted Phase 2 rationale is [`/RATIONALE_PHASE2.md`](../../RATIONALE_PHASE2.md) (identical to the `RATIONALE.md` asset of the `phase2-submission` release). Kept for the audit trail only.
+
 # Phase 2 rationale (CloudLinux Engineering Discovery Challenge)
 
 Final commit: detector-p2 `f4bde56` (binaries from `7b653b3`). Submission: `submission.patch` = complete `detector/` tree against the ORIGINAL package baseline `d15f70fbf24535e601f9154a4e1f6e1d409c1c98`,

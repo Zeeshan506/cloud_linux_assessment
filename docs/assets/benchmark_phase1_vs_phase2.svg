@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="300" viewBox="0 0 760 300" font-family="Helvetica,Arial,sans-serif" font-size="12">
+<rect width="760" height="300" fill="white"/>
+<text x="16" y="24" font-size="16" font-weight="bold" fill="#222">50,000-operation incident: Phase 1 vs Phase 2</text>
+<text x="16" y="44" fill="#555">same workload and scanner (200 jobs/s); both missed 0 of 15,159 changed paths</text>
+<rect x="16" y="52" width="12" height="12" fill="#c0504d"/><text x="34" y="62" fill="#222">Phase 1</text>
+<rect x="206" y="52" width="12" height="12" fill="#2f7d4f"/><text x="224" y="62" fill="#222">Phase 2 (final)</text>
+<text x="242" y="108.0" text-anchor="end" fill="#222">busy responses from scanner</text>
+<rect x="250" y="84" width="141.54461538461538" height="17" fill="#c0504d"/><text x="396.5446153846154" y="97" fill="#222">7,667</text>
+<rect x="250" y="104" width="1" height="17" fill="#2f7d4f"/><text x="255.0" y="117" fill="#222">0</text>
+<text x="242" y="168.0" text-anchor="end" fill="#222">send attempts</text>
+<rect x="250" y="144" width="440.916923076923" height="17" fill="#c0504d"/><text x="695.916923076923" y="157" fill="#222">23,883</text>
+<rect x="250" y="164" width="285.7661538461539" height="17" fill="#2f7d4f"/><text x="540.7661538461539" y="177" fill="#222">15,479</text>
+<text x="242" y="228.0" text-anchor="end" fill="#222">accepted duplicate jobs</text>
+<rect x="250" y="204" width="19.513846153846146" height="17" fill="#c0504d"/><text x="274.51384615384615" y="217" fill="#222">1,057</text>
+<rect x="250" y="224" width="4.578461538461539" height="17" fill="#2f7d4f"/><text x="259.5784615384615" y="237" fill="#222">248</text>
+<line x1="250" y1="74" x2="250" y2="258" stroke="#888"/>
+</svg>
