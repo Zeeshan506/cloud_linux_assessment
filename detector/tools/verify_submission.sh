@@ -19,5 +19,7 @@ test -x "$S/b/detector/run.sh" || { echo "run.sh not executable after apply"; ex
 (cd "$S/b" && git status --porcelain | grep -v '^?? detector\|^ M\|^A ' || true)
 # same tree as the work branch?
 git -C "$REPO" archive "$BR" detector | tar -x -C "$S" && diff -r "$S/detector" "$S/b/detector" && echo "TREE_IDENTICAL"
+# shipped binaries must correspond to the shipped source (reproducible build)
+cp -r "$S/b/detector/bin" "$S/bin.shipped" && (cd "$S/b/detector" && ./tools/build.sh >/dev/null) && diff -r "$S/bin.shipped" "$S/b/detector/bin" && echo "BINARIES_MATCH_SOURCE"
 (cd "$S/b" && python3 detector/tests/e2e.py --scenario "${SCENARIO:-steady}" --duration "${DURATION:-20}")
 echo "patch at $S/submission.patch"
