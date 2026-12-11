@@ -119,3 +119,21 @@ We retain every recoverable genuine change on local disk and pace the scanner co
 fill (reported loudly, never silent). **Strongest objection:** the persistent backlog, the journal fsyncs and the reconciliation walks consume I/O and CPU on a host that is already under attack, and the in-memory index
 (measured ~450 B per tracked path, i.e. ~450 MB per million relevant files) is not bounded. Mitigations: group commit, paced and coalesced walks, per-path dedup, storage health alerts. Remaining limitations: compaction briefly blocks
 (measured ~0.8 s stall at 1M paths), a disk-sorted inventory would be the next step, an overflow/offline gap recovers only the latest versions, host reboot recovery and verdict tracking are out of scope.
+
+
+## Phase 2 measured results (final build; unmodified fixtures; ground truth = sha256/inode/exec snapshot; delivery = scanner-ACCEPTED acks)
+| Scenario | Result |
+|---|---|
+| 50,000-op incident, scanner 200 jobs/s, `DETECTOR_RATE_INITIAL=MAX=200` | 15,159 changed paths, 0 missed, **0 busy**, 15,479 accepted (15,231 unique incl. 192 baseline, 248 accepted duplicates; Phase 1: 7,667 busy, 1,057 duplicates), 32,254 queued changes coalesced, peak RSS 27.7 MB, CPU 14.3 s, journal 8.4 MB, backlog drained 71.5 s after load (scanner-bound) |
+| Same shape, pacer defaults only (no rate configured), 20,000 ops | 6,087 changed paths, 0 missed, 1 busy (one probing episode, retained and retried), 34 s drain, RSS 18.7 MB |
+| Scanner slow mode (20 jobs/s), 1,200-op burst | 0 busy, all 451 changed paths accepted |
+| 240 s scanner outage with changes continuing | 186 changed paths, all accepted after recovery, 0 lost, journal ~68 KB, no reconnect storm |
+| Detector SIGKILL mid-burst, restart | 1,002 of 1,002 accepted; 395 acknowledged before the kill, the rest replayed from the journal |
+| First launch, then unchanged restart | 192 relevant files submitted on first start; 0 on restart (default per-tree state dir also verified) |
+| Changes made while the detector was stopped (modify, create, atomic replace, delete) | 7 of 7 changed paths recovered; 0 unchanged files resubmitted; deleted file not resubmitted |
+| Real kernel queue overflow (detector SIGSTOPped, 40,000 files created) | overflow logged, reconciliation walk recovered all 40,000, 0 busy |
+| Repeated writes inside the dedup window (100 rewrites of 5 files) | 5 accepted jobs, last sent version equals final file size |
+| Genuine changes outside the window (3 changes, 5 s apart) | 3 accepted, last sent size equals final size |
+| Fairness (6,000 files in one account, 5 in another, scanner 100 jobs/s) | light account fully acknowledged in 2.1 s (heavy account had 32 of 6,000 sent by then) |
+| Storage failure (state dir on a 256 KB tmpfs, real ENOSPC) | explicit ERROR logged, detector alive, work kept in memory, no silent loss |
+Unit/integration tests: state (65 real SIGKILLs incl. mid-compaction, torn tail, ENOSPC/EIO injection, 100k-job fairness), pacer, reconcile, pipeline, scanner (fake and real stub). Not verified: XFS, arm64 execution, fanotify end-to-end on ext4/Docker (Btrfs bind mounts fall back to inotify), disk-sorted inventory at millions of paths.

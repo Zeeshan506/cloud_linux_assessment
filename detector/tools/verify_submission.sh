@@ -22,4 +22,5 @@ git -C "$REPO" archive "$BR" detector | tar -x -C "$S" && diff -r "$S/detector" 
 # shipped binaries must correspond to the shipped source (reproducible build)
 cp -r "$S/b/detector/bin" "$S/bin.shipped" && (cd "$S/b/detector" && ./tools/build.sh >/dev/null) && diff -r "$S/bin.shipped" "$S/b/detector/bin" && echo "BINARIES_MATCH_SOURCE"
 (cd "$S/b" && python3 detector/tests/e2e.py --scenario "${SCENARIO:-steady}" --duration "${DURATION:-20}")
+for sc in ${P2_SCENARIOS:-baseline offline sigkill}; do (cd "$S/b" && python3 detector/tests/p2_e2e.py "$sc" | tail -1); done
 echo "patch at $S/submission.patch"

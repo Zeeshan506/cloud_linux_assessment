@@ -267,7 +267,9 @@ def sc_disk(a):  # run inside `unshare -Urm`: tiny tmpfs for the state dir => re
 
 
 def sc_incident(a):
-    env = Env(); env.start_scanner("--rate", str(a.scanner_rate)); env.start_detector(DETECTOR_RATE_INITIAL=a.scanner_rate, DETECTOR_RATE_MAX=a.scanner_rate)
+    env = Env(); env.start_scanner("--rate", str(a.scanner_rate))
+    if a.unconfigured: env.start_detector()  # pacer defaults only: no operator-supplied scanner rate
+    else: env.start_detector(DETECTOR_RATE_INITIAL=a.scanner_rate, DETECTOR_RATE_MAX=a.scanner_rate)
     before = e2e.snap(env.tree); t0 = time.time(); env.load("incident", burst_size=a.burst, burst_duration=2, duration=12)
     t_load = time.time(); exp = expected_changes(before, e2e.snap(env.tree)); ok = env.wait_accepted(exp, a.timeout)
     res = {"scenario": "incident", "expected": len(exp), "drain_s_after_load": round(time.time() - t_load, 1), **env.counts()}
@@ -287,5 +289,5 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("scenario", choices=sorted(SC))
     ap.add_argument("--duration", type=float, default=20); ap.add_argument("--burst", type=int, default=3000)
     ap.add_argument("--outage-s", type=float, default=150); ap.add_argument("--window", type=float, default=2.0)
-    ap.add_argument("--scanner-rate", type=int, default=200); ap.add_argument("--timeout", type=float, default=300)
+    ap.add_argument("--scanner-rate", type=int, default=200); ap.add_argument("--unconfigured", action="store_true"); ap.add_argument("--timeout", type=float, default=300)
     a = ap.parse_args(); sys.exit(SC[a.scenario](a))
