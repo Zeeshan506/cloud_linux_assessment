@@ -2,3 +2,4 @@
 bin/detector
 bin/detector.amd64
 bin/detector.arm64
+__pycache__/
